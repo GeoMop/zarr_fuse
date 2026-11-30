@@ -498,8 +498,10 @@ def build_timeseries_views(
             for lo, hi in intervals:
                 lo, hi = max(lo, start), min(hi, end)
                 if lo <= hi:
-                    count = max(1, round(512 * (hi - lo) / duration) + 1) if duration else 1
-                    ticks.extend(np.linspace(lo.timestamp() * 1000, hi.timestamp() * 1000, count))
+                    # Compute the fraction before scaling to avoid overflowing a Timedelta.
+                    fraction = (hi - lo) / duration if duration else 0
+                    tick_count = round(fraction * 512) + 1
+                    ticks.extend(np.linspace(lo.timestamp() * 1000, hi.timestamp() * 1000, tick_count))
 
         def update(plot, _element):
             axis = plot.handles.get("year_coverage")

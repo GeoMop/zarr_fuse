@@ -63,11 +63,12 @@ When the estimate fits the read budget, the pane reads all selected measurements
 Wider intervals may show a **Sampled preview** drawn from a selection of time blocks across the
 viewport. The **Loaded periods** strip just above the date labels marks which blocks were fetched.
 Breaks in the line over the strip indicate missing measurements in those blocks. Zoom into an
-interval to load the original measurements and hide the strip. At dense scales the plot can
-also reduce the points sent to the browser.
+interval to load the original measurements and hide the strip. When you zoom back out, recently
+visited exact intervals stay visible and extend the strip. At dense scales the plot can also
+reduce the points sent to the browser.
 
-**Reload Data** refreshes the source snapshot after data is appended. The year pane uses the
-updated time axis as soon as the dashboard reloads.
+**Reload Data** refreshes the source snapshot and clears the remembered windows. The year pane
+uses the updated time axis as soon as the dashboard reloads.
 
 ### Performance profiling
 

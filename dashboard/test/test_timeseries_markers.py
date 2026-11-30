@@ -45,13 +45,16 @@ def test_indicator_markers_are_inside_the_visible_window(
                 times = pd.to_datetime(renderer.data_source.data["time"])
                 assert (times >= start).all() and (times <= end).all()
             if pane == "left":
-                preview_before = _curves(view)[0].dimension_values(0)
                 _pan(view, "2024-01-03", "2024-01-04")
                 await _until(lambda: windows["left"].changed.revision == 2)
-                assert len(_curves(view)[0]) == 25
+                zoomed_times = pd.DatetimeIndex(_curves(view)[0].dimension_values(0))
+                assert len(zoomed_times) == 25
                 _pan(view, start, end)
                 assert windows["left"].changed.revision == 2
-                assert (_curves(view)[0].dimension_values(0) == preview_before).all()
+                assert zoomed_times.isin(_curves(view)[0].dimension_values(0)).all()
+                for renderer in markers:
+                    times = pd.to_datetime(renderer.data_source.data["time"])
+                    assert (times >= start).all() and (times <= end).all()
             state.clear()
             assert not len(_curves(view)[0])
         finally:

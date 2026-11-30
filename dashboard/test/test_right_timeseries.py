@@ -15,8 +15,9 @@ from bokeh.models import GlyphRenderer, Line, Scatter, VStrip
 from holoviews import streams
 from zarr.storage import LocalStore
 
+from dashboard import timeseries_requests
 from dashboard.multi_time_views import build_timeseries_views
-from dashboard.timeseries_requests import TimeseriesWindow
+from dashboard.timeseries_requests import SiteWindow, TimeseriesWindow
 
 
 class _Document:
@@ -483,6 +484,29 @@ def test_middle_scales_dense_windows_without_losing_peaks_or_gaps(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("coverage_unit", ["ns", "us"])
+def test_left_coverage_strip_handles_long_intervals(setup_right, monkeypatch, coverage_unit):
+    _, data, state, _ = setup_right
+    start = pd.Timestamp("2022-11-26").as_unit("ns")
+    end = pd.Timestamp("2026-11-05").as_unit("ns")
+    lo = pd.Timestamp("2024-01-01").as_unit(coverage_unit)
+    hi = pd.Timestamp("2024-10-24").as_unit(coverage_unit)
+    state.update_site_data(0, pd.DatetimeIndex([start, end]))
+    windows = _windows(data)
+    traces = {(0, 0): (pd.DatetimeIndex([lo, hi]), np.array([12.0, 13.0]))}
+    monkeypatch.setattr(windows["left"], "request", lambda *_: (traces, "Sampled preview", ((lo, hi),)))
+    left, _, _, *_ = build_timeseries_views(data, {}, state, windows=windows)
+    try:
+        plot = hv.renderer("bokeh").get_plot(left)
+        strip = next(axis for axis in plot.state.below if axis.name == "year_coverage")
+        ticks = pd.to_datetime(strip.ticker.ticks, unit="ms")
+        assert len(ticks) == round(((hi - lo) / (end - start)) * 512) + 1
+        assert ticks[0] == lo and ticks[-1] == hi
+    finally:
+        for controller in windows.values():
+            controller.close()
+
+
 def test_left_previews_history_then_refines_a_skipped_interval(setup_right):
     """History opens with bounded reads and zoom fetches original points."""
     ds, data, state, store = setup_right
@@ -524,13 +548,65 @@ def test_left_previews_history_then_refines_a_skipped_interval(setup_right):
             assert np.isnan(_curves(left)[0].dimension_values(1)).any()
             assert not strip.visible
 
+            reads_before_reset = store.chunk_reads("temp")
             _pan(left, *ds.time.values[[0, -1]])
             assert strip.visible
+            curve = _curves(left)[0]
+            combined_times = curve.dimension_values(0)
+            combined_values = curve.dimension_values(1)
+            for first, last in ((16, 30), (985, 991)):
+                window = ds.temp.isel(time=slice(first, last + 1), entity=0, depth=0)
+                visible = (combined_times >= window.time.values[0]) & (combined_times <= window.time.values[-1])
+                np.testing.assert_array_equal(combined_times[visible], window.time.values)
+                np.testing.assert_array_equal(combined_values[visible], window.values)
+                ticks = pd.to_datetime(strip.ticker.ticks, unit="ms")
+                assert ((ticks >= window.time.values[0]) & (ticks <= window.time.values[-1])).any()
+            assert store.chunk_reads("temp") == reads_before_reset
+
+            _pan(left, start, end)
+            assert "Sampled preview" not in plot.state.title.text
+            assert not strip.visible
+            assert store.chunk_reads("temp") == reads_before_reset
             state.clear()
             assert not strip.visible
         finally:
             for controller in windows.values():
                 controller.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("setting", "limit"), [
+    ("YEAR_HISTORY_MAX_WINDOWS", 1),
+    ("YEAR_HISTORY_MAX_BYTES", 60),
+])
+def test_left_history_eviction_and_reload(setup_right, monkeypatch, setting, limit):
+    ds, data, _, store = setup_right
+    monkeypatch.setattr(timeseries_requests, setting, limit)
+    timestamps = ds.indexes["time"]
+    first = (timestamps[16], timestamps[19])
+    second = (timestamps[96], timestamps[99])
+    sites = (SiteWindow(0, (0,), False),)
+
+    async def run():
+        controller = TimeseriesWindow(_Document(), data, pane="left")
+        try:
+            for revision, bounds in enumerate((first, second, first), start=1):
+                controller.request(bounds, sites, "time", "depth")
+                await _until(lambda: controller.changed.revision == revision)
+            assert store.chunk_reads("temp")[0] == 3
+        finally:
+            controller.close()
+
+        data.client.clear_cache()
+        controller = TimeseriesWindow(_Document(), data, pane="left")
+        try:
+            traces, _, _ = controller.request(first, sites, "time", "depth")
+            assert not traces
+            await _until(lambda: controller.changed.revision == 1)
+            assert store.chunk_reads("temp")[0] == 4
+        finally:
+            controller.close()
 
     asyncio.run(run())
 
