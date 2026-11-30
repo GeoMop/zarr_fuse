@@ -85,12 +85,16 @@ def _request(client, **kwargs):
 
 def test_year_preview_counts_storage_chunks_and_preserves_selected_values(source):
     client, ds, store, _ = source
-    result, status = client.get_timeseries_preview(
+    result, status, coverage = client.get_timeseries_preview(
         "test", "/sensors", variable="reordered", start=ds.time.values[0],
         end=ds.time.values[-1], sites={1: (2, 0)}, max_gets=4,
     )
 
     assert status == "Sampled preview"
+    assert coverage == (
+        (pd.Timestamp(ds.time.values[0]), pd.Timestamp(ds.time.values[2])),
+        (pd.Timestamp(ds.time.values[6]), pd.Timestamp(ds.time.values[7])),
+    )
     assert len(result[1]) == 2
     for part, positions in zip(result[1], (slice(0, 3), slice(6, 8))):
         xr.testing.assert_identical(
@@ -103,12 +107,13 @@ def test_year_preview_counts_storage_chunks_and_preserves_selected_values(source
 
 def test_year_preview_refines_across_duplicate_boundary(source):
     client, ds, store, _ = source
-    result, status = client.get_timeseries_preview(
+    result, status, coverage = client.get_timeseries_preview(
         "test", "/sensors", variable="air", start=ds.time.values[2],
         end=ds.time.values[3], sites={0: None, 1: None}, max_gets=4,
     )
 
     assert status == ""
+    assert coverage == ()
     for site in result:
         xr.testing.assert_identical(result[site][0], ds.air.isel(time=slice(2, 4), site=site))
     assert store.chunk_reads("sensors/air")[0] == 2  # Both sites share each time block.
@@ -116,25 +121,38 @@ def test_year_preview_refines_across_duplicate_boundary(source):
 
 def test_year_preview_honors_memory_budget_without_reading(source):
     client, ds, store, _ = source
-    result, status = client.get_timeseries_preview(
+    result, status, coverage = client.get_timeseries_preview(
         "test", "/sensors", variable="temp", start=ds.time.values[0],
         end=ds.time.values[-1], sites={0: (0,)}, max_decoded_bytes=1,
     )
 
     assert result == {}
     assert status == "Selection exceeds read budget"
+    assert coverage == ()
     assert store.chunk_reads("sensors/temp") == (0, 0)
 
 
 def test_year_preview_rejects_unknown_storage_cost_without_a_raw_scan(source):
     client, ds, store, _ = source
-    result, status = client.get_timeseries_preview(
+    result, status, coverage = client.get_timeseries_preview(
         "test", "/sensors", variable="sharded", start=ds.time.values[0],
         end=ds.time.values[-1], sites={0: None},
     )
     assert result == {}
     assert status == "Preview unavailable for this chunk layout"
+    assert coverage == ()
     assert store.chunk_reads("sensors/sharded") == (0, 0)
+
+
+def test_year_preview_reports_coverage_when_budget_loads_only_last_block(source):
+    client, ds, store, _ = source
+    _, status, coverage = client.get_timeseries_preview(
+        "test", "/sensors", variable="air", start=ds.time.values[0],
+        end=ds.time.values[-1], sites={0: None}, max_gets=1,
+    )
+    assert status == "Sampled preview"
+    assert coverage == ((pd.Timestamp(ds.time.values[6]), pd.Timestamp(ds.time.values[7])),)
+    assert store.chunk_reads("sensors/air")[0] == 1
 
 
 @pytest.mark.parametrize("variable", ["temp", "reordered"])

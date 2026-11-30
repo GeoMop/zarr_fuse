@@ -206,7 +206,7 @@ def _compare_readers(
                                 else end
                             )
                             if window in ("preview", "year-zoom"):
-                                result, _ = client.get_timeseries_preview(
+                                result, _, _ = client.get_timeseries_preview(
                                     "benchmark", args.group, variable=args.variable,
                                     start=start, end=request_end, sites={args.entity_index: None},
                                     max_gets=args.preview_max_gets,

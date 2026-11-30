@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 Bounds = tuple[pd.Timestamp, pd.Timestamp]
 TraceKey = tuple[int, int]
 Traces = dict[TraceKey, tuple[pd.DatetimeIndex, np.ndarray]]
+WindowResult = tuple[Traces, str, tuple[Bounds, ...]]
 _WindowChanged = streams.Stream.define("TimeseriesWindowChanged", revision=0)
 
 
@@ -77,7 +78,7 @@ class TimeseriesWindow:
         self._selection: streams.Params | None = None
         self._closed = False
         self._wanted: _Request | None = None
-        self._loaded: dict[bool, tuple[_Request, Traces, str]] = {}
+        self._loaded: dict[bool, tuple[_Request, WindowResult]] = {}
         self._error = ""
         self._timeout = None
         self._delivery = None
@@ -95,13 +96,13 @@ class TimeseriesWindow:
             self.data.display_variable,
         )
 
-    def _covered(self, request: _Request) -> tuple[Traces, str] | None:
+    def _covered(self, request: _Request) -> WindowResult | None:
         exact = self._loaded.get(False)
         if exact is not None and exact[0].covers(request):
-            return exact[1], exact[2]
+            return exact[1]
         preview = self._loaded.get(True)
         if preview is not None and preview[0] == request:
-            return preview[1], preview[2]
+            return preview[1]
         return None
 
     def request(
@@ -110,13 +111,13 @@ class TimeseriesWindow:
         sites: tuple[SiteWindow, ...],
         time_dim: str,
         depth_dim: str | None,
-    ) -> tuple[Traces, str]:
-        """Queue the latest uncovered window and return available traces and status."""
+    ) -> WindowResult:
+        """Queue an uncovered window and return available traces, status, and sampled coverage."""
         if not self._is_current():
-            return {}, ""
+            return {}, "", ()
         if not sites:
             self.clear_selection()
-            return {}, ""
+            return {}, "", ()
         request = _Request(bounds, sites)
         covered = self._covered(request)
         if request != self._wanted:
@@ -139,16 +140,17 @@ class TimeseriesWindow:
                     lambda: self._start(time_dim, depth_dim), 75
                 )
         if self.doc is None:
-            return {}, ""
+            return {}, "", ()
         if covered is not None:
             return covered
         previous = {}
+        coverage = ()
         status = self._error or "Loading window…"
         if self.pane == "left" and self._loaded:
-            _, previous, previous_status = self._loaded.get(True) or self._loaded[False]
+            _, (previous, previous_status, coverage) = self._loaded.get(True) or self._loaded[False]
             if previous and previous_status:
                 status = f"{previous_status} · {status}"
-        return previous, status
+        return previous, status, coverage
 
     def _cancel_timeout(self) -> None:
         if self._timeout is not None:
@@ -203,16 +205,17 @@ class TimeseriesWindow:
 
     def _read(
         self, request: _Request, time_dim: str, depth_dim: str | None, stop: Event
-    ) -> tuple[Traces, str]:
+    ) -> WindowResult:
         """Materialize each selected site in the worker thread."""
         view, group, variable = self.context
         start, end = request.bounds
         traces: Traces = {}
         status = ""
+        coverage = ()
         year = self.pane == "left"
         with measure_operation(f"{self._operation_name}.read"):
             if year:
-                parts_by_site, status = self.client.get_timeseries_preview(
+                parts_by_site, status, coverage = self.client.get_timeseries_preview(
                     view,
                     group,
                     variable=variable,
@@ -243,16 +246,17 @@ class TimeseriesWindow:
                 times, values = _plot_samples(parts, time_dim, depth_dim)
                 for column, depth in enumerate(site.depths):
                     traces[(site.entity, depth)] = (times, values[:, column])
-        return traces, status
+        return traces, status, coverage
 
     async def _load(
         self, request: _Request, time_dim: str, depth_dim: str | None, stop: Event
     ) -> None:
         op = operation(self._operation_name, sites=len(request.sites))
         status = ""
+        coverage = ()
         with op.activate():
             try:
-                traces, status = await asyncio.to_thread(
+                traces, status, coverage = await asyncio.to_thread(
                     self._read, request, time_dim, depth_dim, stop
                 )
             except asyncio.CancelledError:
@@ -280,7 +284,7 @@ class TimeseriesWindow:
             ):
                 self._error = "Window load failed" if traces is None else ""
                 if traces is not None:
-                    self._loaded[bool(status)] = (request, traces, status)
+                    self._loaded[bool(status)] = (request, (traces, status, coverage))
                 with measure_operation(f"{self._operation_name}.update"):
                     if traces is not None:
                         count(

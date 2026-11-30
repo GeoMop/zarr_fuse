@@ -570,10 +570,10 @@ class LocalClient:
         max_gets: int = YEAR_PREVIEW_MAX_GETS,
         max_decoded_bytes: int = YEAR_PREVIEW_MAX_DECODED_BYTES,
         cancelled: Callable[[], bool] = lambda: False,
-    ) -> tuple[dict[int, list[xr.DataArray]], str]:
-        """Read a chunk-budgeted year viewport and return separate runs for each site."""
+    ) -> tuple[dict[int, list[xr.DataArray]], str, tuple[tuple[pd.Timestamp, pd.Timestamp], ...]]:
+        """Read a year viewport and return site runs, status, and sampled UTC intervals."""
         if not sites or cancelled():
-            return {}, ""
+            return {}, "", ()
         ds, fields, time_index = self._timeseries_group(
             self._timeseries_window_cache, view_name, group_path.strip("/"), backend_indexing=True
         )
@@ -588,7 +588,7 @@ class LocalClient:
             or not {fields.time, fields.entity} <= set(array.dims)
             or set(array.dims) - {fields.time, fields.entity, fields.vertical}
         ):
-            return {}, "Preview unavailable for this chunk layout"
+            return {}, "Preview unavailable for this chunk layout", ()
 
         chunks = dict(zip(array.dims, stored))
         start, end = _utc_bounds(start, end)
@@ -596,7 +596,7 @@ class LocalClient:
             start, end = start.tz_localize("UTC"), end.tz_localize("UTC")
         first, last = bisect_left(time_index, start), bisect_right(time_index, end)
         if first >= last:
-            return {}, ""
+            return {}, "", ()
 
         # Group sites that share a storage chunk so we only decode that chunk once.
         groups: dict[int, list[int]] = {}
@@ -624,7 +624,7 @@ class LocalClient:
                 gets_per_block += 1
             selections.append(selectors)
         if not gets_per_block:
-            return {}, ""
+            return {}, "", ()
 
         time_chunk = chunks[fields.time]
         stored_dtype = np.dtype(array.encoding.get("dtype", array.dtype))
@@ -632,7 +632,7 @@ class LocalClient:
         allowed_blocks = min(max_gets, max_decoded_bytes // bytes_per_chunk) // gets_per_block
         runs, sampled = _preview_time_slices(first, last, time_chunk, allowed_blocks)
         if not runs:
-            return {}, "Selection exceeds read budget"
+            return {}, "Selection exceeds read budget", ()
 
         count("timeseries.preview.estimated_gets", gets_per_block * sum(
             (run.stop - 1) // time_chunk - run.start // time_chunk + 1 for run in runs
@@ -641,7 +641,7 @@ class LocalClient:
         for run in runs:
             for selectors in selections:
                 if cancelled():
-                    return {}, ""
+                    return {}, "", ()
                 with stage("timeseries_window.read"):
                     loaded = array.isel({fields.time: run, **selectors}).load()
                 depths = selectors.get(depth_dim, [])
@@ -651,7 +651,12 @@ class LocalClient:
                     if depth_dim in chunks and sites[entity] is not None:
                         part = part.isel({depth_dim: [depth_positions[depth] for depth in sites[entity]]})
                     parts[entity].append(part)
-        return parts, "Sampled preview" if sampled else ""
+        if not sampled:
+            return parts, "", ()
+        coverage = tuple(
+            _utc_bounds(time_index[run.start], time_index[run.stop - 1]) for run in runs
+        )
+        return parts, "Sampled preview", coverage
 
     def get_timeseries_window_data(
         self,

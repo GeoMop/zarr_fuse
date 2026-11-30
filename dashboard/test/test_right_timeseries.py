@@ -11,7 +11,7 @@ import panel as pn
 import pytest
 import xarray as xr
 from bokeh.document import Document
-from bokeh.models import GlyphRenderer, Line, Scatter
+from bokeh.models import GlyphRenderer, Line, Scatter, VStrip
 from holoviews import streams
 from zarr.storage import LocalStore
 
@@ -498,14 +498,36 @@ def test_left_previews_history_then_refines_a_skipped_interval(setup_right):
             assert store.chunk_reads("temp")[0] == 24
             start, end = ds.time.values[[16, 30]]
             assert not np.isin(start, preview.dimension_values(0))
+            strip = next(axis for axis in plot.state.below if axis.name == "year_coverage")
+            assert plot.state.below[0] is strip
+            assert strip.axis_label == "Loaded periods"
+            assert strip.visible
+            ticks = pd.to_datetime(strip.ticker.ticks, unit="ms")
+            assert not ((ticks >= start) & (ticks <= end)).any()
+            assert ticks.min() == ds.time.values[0]
+            assert not any(
+                isinstance(renderer, GlyphRenderer) and isinstance(renderer.glyph, VStrip)
+                for renderer in plot.state.renderers
+            )
             _pan(left, start, end)
             await _until(lambda: windows["left"].changed.revision == 2)
             assert "Sampled preview" not in plot.state.title.text
+            assert not strip.visible
             expected = ds.temp.isel(time=slice(16, 31), entity=0, depth=0)
             np.testing.assert_array_equal(_curves(left)[0].dimension_values(1), expected.values)
             assert store.chunk_reads("temp")[0] == 26
             _pan(left, ds.time.values[18], end)
             assert store.chunk_reads("temp")[0] == 26
+
+            _pan(left, *ds.time.values[[985, 991]])
+            await _until(lambda: windows["left"].changed.revision == 3)
+            assert np.isnan(_curves(left)[0].dimension_values(1)).any()
+            assert not strip.visible
+
+            _pan(left, *ds.time.values[[0, -1]])
+            assert strip.visible
+            state.clear()
+            assert not strip.visible
         finally:
             for controller in windows.values():
                 controller.close()

@@ -61,9 +61,10 @@ Each year request has a budget of 24 measurement chunks and 16 MiB of decoded me
 
 When the estimate fits the read budget, the pane reads all selected measurements in that interval.
 Wider intervals may show a **Sampled preview** drawn from a selection of time blocks across the
-viewport. Blank areas between preview segments indicate intervals that were skipped. Zoom in to
-read the original measurements for those intervals. At dense scales the plot can also reduce the
-points sent to the browser.
+viewport. The **Loaded periods** strip just above the date labels marks which blocks were fetched.
+Breaks in the line over the strip indicate missing measurements in those blocks. Zoom into an
+interval to load the original measurements and hide the strip. At dense scales the plot can
+also reduce the points sent to the browser.
 
 **Reload Data** refreshes the source snapshot after data is appended. The year pane uses the
 updated time axis as soon as the dashboard reloads.

@@ -7,6 +7,7 @@ import holoviews as hv
 import numpy as np
 import pandas as pd
 import panel as pn
+from bokeh.models import FixedTicker, LinearAxis
 from holoviews import streams
 
 from dashboard.config import _resolve_fields_for_group_raw
@@ -488,6 +489,38 @@ def build_timeseries_views(
             curves.append(hv.Curve(empty, time_dim, y_axis_label))
         return hv.Overlay(curves + markers), ylim
 
+    def _coverage_strip(intervals, viewport):
+        """Build a separate coverage row that shares the plot's time scale."""
+        ticks = []
+        if intervals:
+            start, end = viewport
+            duration = end - start
+            for lo, hi in intervals:
+                lo, hi = max(lo, start), min(hi, end)
+                if lo <= hi:
+                    count = max(1, round(512 * (hi - lo) / duration) + 1) if duration else 1
+                    ticks.extend(np.linspace(lo.timestamp() * 1000, hi.timestamp() * 1000, count))
+
+        def update(plot, _element):
+            axis = plot.handles.get("year_coverage")
+            if axis is None:
+                if not ticks:
+                    return
+                axis = LinearAxis(
+                    name="year_coverage", axis_label="Loaded periods",
+                    ticker=FixedTicker(), axis_line_color=None, major_label_text_color=None,
+                    major_tick_in=0, major_tick_out=5, major_tick_line_width=4,
+                    major_tick_line_color="#475569", axis_label_text_font_size="10px",
+                    axis_label_text_font_style="normal", axis_label_standoff=3,
+                )
+                # Below-panel renderers closest to the plot come first.
+                plot.state.below.insert(0, axis)
+                plot.handles["year_coverage"] = axis
+            axis.ticker.ticks = ticks
+            axis.visible = bool(ticks)
+
+        return update
+
     def create_timeseries_view(center=None, view="left", x_range=None):
         nonlocal _center_time
         timer = Timer("create_timeseries_view")
@@ -503,19 +536,20 @@ def build_timeseries_views(
         )
         if times is None:
             controller.clear_selection()
-            return build_curves(
+            empty, _ = build_curves(
                 (pd.Timestamp(0), pd.Timestamp(0)),
                 (),
                 {},
                 {},
-            )[0]
+            )
+            return empty.opts(hooks=[_coverage_strip((), None)]) if view == "left" else empty
         if center is not None:
             _center_time = center
         elif _center_time is None:
             _center_time = times.min() + 0.95 * (times.max() - times.min())
         viewport, home, full = plot_viewport(view, times, _center_time, x_range)
         sites, requests = selected_sites()
-        traces, status = controller.request(
+        traces, status, coverage = controller.request(
             viewport,
             requests,
             time_dim,
@@ -541,21 +575,24 @@ def build_timeseries_views(
             hooks.append(_make_yrange_hook(ylim))
 
         def _apply_axis_theme(plot, element):
-            axis = plot.state.axis
-            axis.major_label_text_color = "#000000"
-            axis.axis_label_text_color = "#000000"
-            axis.axis_line_alpha = 0
-            axis.major_tick_line_alpha = 0
-            axis.minor_tick_line_alpha = 0
+            for axis in plot.state.axis:
+                if axis.name != "year_coverage":
+                    axis.major_label_text_color = "#000000"
+                    axis.axis_label_text_color = "#000000"
+                    axis.axis_line_alpha = 0
+                    axis.major_tick_line_alpha = 0
+                    axis.minor_tick_line_alpha = 0
 
         hooks.append(_apply_axis_theme)
+        if view == "left":
+            hooks.append(_coverage_strip(coverage, viewport))
         n_sites = len(sites)
         site_label = "1 site" if n_sites == 1 else f"{n_sites} sites"
+        title = f"{metric_label} over Time ({site_label})" + (f" · {status}" if status else "")
         timer.stop()
         return overlay.opts(
             responsive=True,
-            title=f"{metric_label} over Time ({site_label})"
-            + (f" ? {status}" if status else ""),
+            title=title,
             tools=["hover", "xwheel_zoom", "xpan", "tap", "reset"],
             active_tools=["xwheel_zoom", "xpan"],
             show_legend=False,
