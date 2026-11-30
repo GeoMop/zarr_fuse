@@ -2,6 +2,7 @@
 
 import asyncio
 from threading import Event, get_ident
+from types import SimpleNamespace
 
 import holoviews as hv
 import numpy as np
@@ -12,6 +13,7 @@ import xarray as xr
 from bokeh.document import Document
 from bokeh.models import GlyphRenderer, Line, Scatter
 from holoviews import streams
+from zarr.storage import LocalStore
 
 from dashboard.multi_time_views import build_timeseries_views
 from dashboard.timeseries_requests import TimeseriesWindow
@@ -190,12 +192,14 @@ def test_zoom_pan_reset_reuses_covered_window_and_tracks_shared_center(
 @pytest.mark.parametrize(
     "supersede", ["pan", "variable", "dataset", "reload", "selection"]
 )
+@pytest.mark.parametrize("pane", ["left", "right"])
 def test_in_flight_result_cannot_publish_after_supersession(
-    setup_right, monkeypatch, supersede
+    setup_right, monkeypatch, supersede, pane
 ):
     """An obsolete read can finish on its thread without updating the pane."""
     _, data, state, _ = setup_right
-    reader = data.client.get_timeseries_window_data
+    reader_name = "get_timeseries_preview" if pane == "left" else "get_timeseries_window_data"
+    reader = getattr(data.client, reader_name)
     entered, release, finished = Event(), Event(), Event()
     calls = []
 
@@ -210,23 +214,23 @@ def test_in_flight_result_cannot_publish_after_supersession(
                 finished.set()
         return reader(*args, **kwargs)
 
-    monkeypatch.setattr(data.client, "get_timeseries_window_data", block)
+    monkeypatch.setattr(data.client, reader_name, block)
 
     async def run():
-        controller = TimeseriesWindow(_Document(), data)
-        _, _, right, *_ = build_timeseries_views(
-            data, {}, state, windows=_windows(data, right=controller)
-        )
+        windows = _windows(data, _Document())
+        controller = windows[pane]
+        left, _, right, *_ = build_timeseries_views(data, {}, state, windows=windows)
+        view = left if pane == "left" else right
         try:
-            _curves(right)
+            _curves(view)
             await _until(entered.is_set)
             if supersede == "pan":
-                _pan(right, "2024-01-03", "2024-01-03T12:00")
+                _pan(view, "2024-01-03", "2024-01-03T12:00")
                 await _until(lambda: controller._timeout is None)
                 assert len(calls) == 1
             elif supersede == "selection":
                 state.clear()
-                _curves(right)
+                _curves(view)
             else:
                 controller.close()
                 if supersede == "variable":
@@ -240,17 +244,18 @@ def test_in_flight_result_cannot_publish_after_supersession(
             if supersede == "pan":
                 await _until(lambda: controller.changed.revision == 1)
                 assert len(calls) == 2
-                assert _curves(right)[0].dimension_values(0)[0] == np.datetime64(
+                assert _curves(view)[0].dimension_values(0)[0] == np.datetime64(
                     "2024-01-03"
                 )
             else:
                 if supersede == "selection":
                     await _until(lambda: controller._active is None)
                 assert controller.changed.revision == 0
-                assert not len(_curves(right)[0])
+                assert not len(_curves(view)[0])
         finally:
             release.set()
-            controller.close()
+            for window in windows.values():
+                window.close()
 
     asyncio.run(run())
 
@@ -478,28 +483,29 @@ def test_middle_scales_dense_windows_without_losing_peaks_or_gaps(
     asyncio.run(run())
 
 
-def test_left_missing_overview_refines_only_after_zoom(setup_right, monkeypatch):
-    """A missing sidecar leaves a zoomable viewport without scanning the source history."""
+def test_left_previews_history_then_refines_a_skipped_interval(setup_right):
+    """History opens with bounded reads and zoom fetches original points."""
     ds, data, state, store = setup_right
-    monkeypatch.delenv("ZF_TIMESERIES_OVERVIEW_DIR", raising=False)
 
     async def run():
         windows = _windows(data, _Document())
         left, _, _, *_ = build_timeseries_views(data, {}, state, windows=windows)
         try:
             plot = hv.renderer("bokeh").get_plot(left)
-            await _until(lambda: "Overview unavailable" in plot.state.title.text)
-            assert store.chunk_reads("temp") == (0, 0)
-            start, end = pd.Timestamp("2024-01-03"), pd.Timestamp("2024-01-04")
+            await _until(lambda: "Sampled preview" in plot.state.title.text)
+            preview = _curves(left)[0]
+            assert np.isnan(preview.dimension_values(1)[16])
+            assert store.chunk_reads("temp")[0] == 24
+            start, end = ds.time.values[[16, 30]]
+            assert not np.isin(start, preview.dimension_values(0))
             _pan(left, start, end)
-            await _until(lambda: len(_curves(left)[0]) > 0)
-            expected = ds.temp.sel(time=slice(start, end)).isel(entity=0, depth=0)
-            np.testing.assert_array_equal(
-                _curves(left)[0].dimension_values(1), expected.values
-            )
-            reads = store.chunk_reads("temp")
-            _pan(left, start + pd.Timedelta(hours=2), end)
-            assert store.chunk_reads("temp") == reads
+            await _until(lambda: windows["left"].changed.revision == 2)
+            assert "Sampled preview" not in plot.state.title.text
+            expected = ds.temp.isel(time=slice(16, 31), entity=0, depth=0)
+            np.testing.assert_array_equal(_curves(left)[0].dimension_values(1), expected.values)
+            assert store.chunk_reads("temp")[0] == 26
+            _pan(left, ds.time.values[18], end)
+            assert store.chunk_reads("temp")[0] == 26
         finally:
             for controller in windows.values():
                 controller.close()
@@ -507,26 +513,34 @@ def test_left_missing_overview_refines_only_after_zoom(setup_right, monkeypatch)
     asyncio.run(run())
 
 
-def test_left_keeps_all_persisted_extrema_and_gap_breaks(setup_right, monkeypatch):
-    """A saved overview may exceed the normal raw budget when it has many gaps."""
-    _, data, state, _ = setup_right
-    values = np.arange(4001, dtype=float)
-    values[1:3200:2] = np.nan
-
-    def read(*args, depth_indices, start, end, **kwargs):
-        times = pd.date_range(start, end, periods=len(values))
-        return {depth: (times, values) for depth in depth_indices}
-
-    monkeypatch.setattr(data.client, "get_timeseries_overview_data", read)
-
+def test_left_refresh_extends_preview_after_appending_data(setup_right, tmp_path, monkeypatch):
+    ds, data, state, _ = setup_right
+    last = ds.indexes["time"][-1] + pd.Timedelta(hours=1)
+    expanded = tmp_path / "expanded.zarr"
+    ds.to_zarr(expanded, consolidated=False, encoding={"temp": {"chunks": (1, 16, 1)}})
+    store = LocalStore(expanded, read_only=True)
+    monkeypatch.setattr(
+        data.client, "_get_group", lambda *_: SimpleNamespace(
+            store=store, group_path="", dataset=xr.open_zarr(store, consolidated=False),
+        )
+    )
     async def run():
         windows = _windows(data, _Document())
         left, _, _, *_ = build_timeseries_views(data, {}, state, windows=windows)
         try:
             await _until(lambda: len(_curves(left)[0]) > 0)
-            np.testing.assert_array_equal(_curves(left)[0].dimension_values(1), values)
+            assert pd.Timestamp(_curves(left)[0].dimension_values(0)[-1]) == last
         finally:
             for controller in windows.values():
                 controller.close()
 
-    asyncio.run(run())
+    with store:
+        site = data.client.get_timeseries_site_metadata("view", "/", variable="temp", entity_index=0)
+        ds.isel(time=[-1]).assign_coords(time=[last]).to_zarr(
+            expanded, append_dim="time", consolidated=False
+        )
+        data.client.clear_cache()
+        updated = data.client.get_timeseries_site_metadata("view", "/", variable="temp", entity_index=0)
+        assert updated["times"][-1] > site["times"][-1]
+        state.update_sites_data([(0, updated)])
+        asyncio.run(run())

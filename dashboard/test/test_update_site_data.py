@@ -83,26 +83,6 @@ class TestUpdateSiteData:
         )
         assert ok is False
 
-    def test_unavailable_depths_preserve_combos_and_bumps_version(self):
-        # A variable whose data is entirely NaN must still replace the site's
-        # data, keep every checked combo intact, and bump version so the plots
-        # re-render (blank) instead of retaining stale old-variable data.
-        state = _make_state()
-        checked_before = state.checked_combinations()
-        v0 = state.version
-
-        ok = state.update_site_data(
-            entity_index=0,
-            availability=[False, False, False],
-            times=["2020-02-01", "2020-02-02", "2020-02-03"],
-            depths=[0.0, 1.0, 2.0],
-        )
-
-        assert ok is True
-        assert state.version > v0
-        assert state.checked_combinations() == checked_before
-        assert all(state.site_depth_all_nan("BH-1", depth) for depth in [0, 1, 2])
-
     def test_counts_stay_consistent_after_depth_change(self):
         # _valid_count / _checked_count must reflect the pruned depth set.
         state = _make_state()

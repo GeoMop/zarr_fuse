@@ -160,18 +160,6 @@ class SelectionState(param.Parameterized):
         site_id, depth_value = self._resolve_canonical(row_key, col_key)
         return self._site_has_depth(site_id, depth_value)
 
-    def site_depth_all_nan(self, site_id: str, depth_value: float) -> bool:
-        """Return ``True`` if the overview reports no finite values for this site and depth."""
-        for site in self._sites:
-            if site["site_id"] == site_id:
-                depths_arr = np.asarray(site["depths"]).ravel()
-                for i, d in enumerate(depths_arr):
-                    if float(d) == float(depth_value):
-                        availability = site.get("availability")
-                        return availability is not None and not bool(availability[i])
-                return False
-        return False
-
     def is_checked(self, row_key, col_key) -> bool | None:
         """Return checked state for *(row_key, col_key)*.
 
@@ -214,7 +202,6 @@ class SelectionState(param.Parameterized):
         depths: Any,
         times: Any,
         *,
-        availability: Sequence[bool] | None = None,
         single_trace: bool | None = None,
     ) -> None:
         """Register a new site and auto-check its finite depths.
@@ -236,7 +223,6 @@ class SelectionState(param.Parameterized):
             "site_id": str(site_id),
             "depths": depths_arr,
             "times": times,
-            "availability": availability,
             "single_trace": single_trace if single_trace is not None else len(depths_arr) == 1,
         })
 
@@ -348,24 +334,21 @@ class SelectionState(param.Parameterized):
         times: Any,
         depths: Any | None,
         *,
-        availability: Sequence[bool] | None = None,
         single_trace: bool | None = None,
     ) -> bool:
-        availability_changed = not np.array_equal(site.get("availability"), availability)
         site["times"] = times
         if single_trace is not None:
             site["single_trace"] = single_trace
         else:
             site.pop("single_trace", None)
-        site["availability"] = availability
 
         if depths is None:
-            return availability_changed
+            return False
 
         new_depths = np.asarray(depths, dtype=float).ravel()
         old_depths = np.asarray(site["depths"]).ravel()
         if np.array_equal(old_depths, new_depths, equal_nan=True):
-            return availability_changed
+            return False
 
         old_depth_count = self._depth_count_for(site["site_id"])
         site["depths"] = new_depths
@@ -418,16 +401,15 @@ class SelectionState(param.Parameterized):
 
             if payload is None:
                 failed.append(entity_index)
-                depth_changed = self._set_site_data(
+                self._set_site_data(
                     site, pd.to_datetime([]), None, single_trace=site.get("single_trace"),
-                ) or depth_changed
+                )
             else:
                 pending = len(site["depths"]) == 0
                 changed = self._set_site_data(
                     site,
                     payload["times"],
                     payload["depths"],
-                    availability=payload.get("availability"),
                     single_trace=payload.get("single_trace"),
                 )
                 if pending:
@@ -701,7 +683,6 @@ function(cell, formatterParams, onRendered) {
                 if (
                     rowData._row_key !== "All" &&
                     rowData["__valid_" + field] === true &&
-                    rowData["__nan_" + field] !== true &&
                     rowData[field] !== true
                 ) {
                     targetValue = true;
@@ -715,8 +696,7 @@ function(cell, formatterParams, onRendered) {
 
                 if (
                     rowData._row_key === "All" ||
-                    rowData["__valid_" + field] !== true ||
-                    rowData["__nan_" + field] === true
+                    rowData["__valid_" + field] !== true
                 ) {
                     continue;
                 }
@@ -736,21 +716,6 @@ function(cell, formatterParams, onRendered) {
     }
 
     const value = cell.getValue();
-
-    // All-NaN cells: gray background, no interaction.
-    if (value === "__nan_true" || value === "__nan_false") {
-        const element = document.createElement("span");
-        element.innerHTML = value === "__nan_true" ? "&#10003;" : "&#10007;";
-        element.style.color = "#64748b";
-        element.style.opacity = "0.5";
-        element.style.display = "flex";
-        element.style.alignItems = "center";
-        element.style.justifyContent = "center";
-        element.style.width = "100%";
-        element.style.height = "100%";
-        cell.getElement().style.background = "#374151";
-        return element;
-    }
 
     // Invalid cells remain empty and non-clickable.
     if (value !== true && value !== false) {
@@ -836,7 +801,6 @@ function(cell, formatterParams, onRendered) {
                 for (const field of selectionFields) {
                     if (
                         rowData["__valid_" + field] === true &&
-                        rowData["__nan_" + field] !== true &&
                         rowData[field] !== true
                     ) {
                         targetValue = true;
@@ -853,7 +817,7 @@ function(cell, formatterParams, onRendered) {
                 }
 
                 for (const field of selectionFields) {
-                    if (rowData["__valid_" + field] !== true || rowData["__nan_" + field] === true) {
+                    if (rowData["__valid_" + field] !== true) {
                         continue;
                     }
 
@@ -877,7 +841,6 @@ function(cell, formatterParams, onRendered) {
         for (const field of selectionFields) {
             if (
                 clickedData["__valid_" + field] === true &&
-                clickedData["__nan_" + field] !== true &&
                 clickedData[field] !== true
             ) {
                 targetValue = true;
@@ -886,7 +849,7 @@ function(cell, formatterParams, onRendered) {
         }
 
         for (const field of selectionFields) {
-            if (clickedData["__valid_" + field] !== true || clickedData["__nan_" + field] === true) {
+            if (clickedData["__valid_" + field] !== true) {
                 continue;
             }
 
@@ -911,7 +874,7 @@ def _hidden_columns(df: pd.DataFrame, row_dim: str) -> list[str]:
     hidden = [
         c
         for c in df.columns
-        if c.startswith("__valid_") or c.startswith("__nan_") or c in ("entity_index", "_row_key")
+        if c.startswith("__valid_") or c in ("entity_index", "_row_key")
     ]
     if row_dim != "entity":
         hidden.append("_actions")
@@ -981,7 +944,6 @@ def build_assignment_matrix(
             col_s = str(col_key)
             header_row[col_s] = None
             header_row[f"__valid_{col_s}"] = False
-            header_row[f"__nan_{col_s}"] = False
         rows.append(header_row)
 
         for row_key in row_keys:
@@ -997,21 +959,11 @@ def build_assignment_matrix(
                 col_s = str(col_key)
                 valid = selection_state.is_valid(row_key, col_key)
                 if valid:
-                    checked = selection_state.is_checked(row_key, col_key)
-                    if row_dim == "entity":
-                        is_nan = selection_state.site_depth_all_nan(str(row_key), col_key)
-                    else:
-                        is_nan = selection_state.site_depth_all_nan(str(col_key), row_key)
-                    if is_nan:
-                        row[col_s] = "__nan_true" if checked else "__nan_false"
-                    else:
-                        row[col_s] = bool(checked)
+                    row[col_s] = bool(selection_state.is_checked(row_key, col_key))
                     row[f"__valid_{col_s}"] = True
-                    row[f"__nan_{col_s}"] = is_nan
                 else:
                     row[col_s] = None
                     row[f"__valid_{col_s}"] = False
-                    row[f"__nan_{col_s}"] = False
             rows.append(row)
 
         df = pd.DataFrame(rows)

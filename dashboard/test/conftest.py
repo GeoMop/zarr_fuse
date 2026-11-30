@@ -39,11 +39,6 @@ def setup_right(tmp_path, monkeypatch):
     ds.to_zarr(path, consolidated=False, encoding={"temp": {"chunks": (1, 16, 1)}})
     store = CountingStore(LocalStore(path, read_only=True))
     client = LocalClient(Path("unused.yaml"))
-    monkeypatch.setattr(
-        client,
-        "_overview_source",
-        lambda handle: (handle.store_uri, LocalStore(path, read_only=True)),
-    )
     fields = SchemaFieldsConfig("lat", "lon", "time", "entity", "depth")
     schema = SchemaConfig(file="", fields=fields)
     monkeypatch.setattr(
@@ -52,7 +47,9 @@ def setup_right(tmp_path, monkeypatch):
     monkeypatch.setattr(
         client,
         "_get_group",
-        lambda *_: SimpleNamespace(dataset=xr.open_zarr(store, consolidated=False)),
+        lambda *_: SimpleNamespace(
+            store=store, group_path="", dataset=xr.open_zarr(store, consolidated=False)
+        ),
     )
     monkeypatch.setattr(client, "get_variable_metadata", lambda *_: {})
     monkeypatch.setattr(

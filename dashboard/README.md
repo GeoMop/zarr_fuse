@@ -53,35 +53,20 @@ DASHBOARD_PROFILE=1             # enables structured timing output via
                                 # logging.getLogger("dashboard.performance")
 ```
 
-### Time-series overviews
+### Year-scale time series
 
-The month and day panes can open directly from raw time windows. The history pane uses one coarse,
-preprocessed Zarr overview per source, group, and variable. It can switch to raw measurements when
-zoomed to a window no wider than the configured month span.
+The year pane reads the same Zarr source as the month and day panes. It uses the selected boreholes,
+depths and visible time range to estimate the number and decoded size of measurement chunks.
+Each year request has a budget of 24 measurement chunks and 16 MiB of decoded measurement data.
 
-Generate each overview from the repository root using the same view configuration as the dashboard:
+When the estimate fits the read budget, the pane reads all selected measurements in that interval.
+Wider intervals may show a **Sampled preview** drawn from a selection of time blocks across the
+viewport. Blank areas between preview segments indicate intervals that were skipped. Zoom in to
+read the original measurements for those intervals. At dense scales the plot can also reduce the
+points sent to the browser.
 
-```text
-python -m dashboard.scripts.build_timeseries_overview VIEWS_YAML VIEW GROUP VARIABLE OVERVIEW_DIRECTORY
-```
-
-Set `ZF_TIMESERIES_OVERVIEW_DIR` to that directory on the dashboard server. The directory is local
-to the dashboard process and may be mounted read-only. The command can read a configured local or S3
-source and writes a new, separate local Zarr store. Each default overview has 750 time buckets.
-It stores original timestamps for the first, last, minimum, and maximum samples of each finite
-run in each bucket, plus gap breaks and per-depth historical availability.
-
-Sidecar names include the source URI, group, variable, shape, coordinate values, and
-`ZF_TIMESERIES_OVERVIEW_REVISION`. A changed time axis or source shape selects a new filename.
-To refresh after in-place measurement corrections or to change the bucket count, set a new revision
-in both the preprocessing and dashboard environments and regenerate the configured overviews before
-deploying that revision. The generator refuses to replace an existing sidecar. Dashboard reload
-discards cached metadata and discovers newly generated sidecars. Keep old revisions as needed or
-remove them from the sidecar directory after rollout.
-
-When a sidecar is missing or no longer matches, the history pane prompts users to zoom for raw
-measurements. Month and day can still load independently. Depths with unknown availability remain
-selectable until a summary provides a history-wide answer.
+**Reload Data** refreshes the source snapshot after data is appended. The year pane uses the
+updated time axis as soon as the dashboard reloads.
 
 ### Performance profiling
 

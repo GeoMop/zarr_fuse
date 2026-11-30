@@ -12,7 +12,6 @@ from types import SimpleNamespace
 import pytest
 from bokeh.document import Document
 from panel.io.state import set_curdoc
-from zarr.storage import LocalStore
 
 from dashboard import composed, profiling
 from dashboard.data import DashboardData
@@ -191,23 +190,13 @@ def test_startup_overlaps_reads_and_attaches_ready_windows(startup) -> None:
         assert all(thread != startup.thread for _, thread, _, _ in read.calls)
 
 
-@pytest.mark.parametrize("delay_overview", [False, True])
+@pytest.mark.parametrize("delay_preview", [False, True])
 def test_startup_loads_each_pane_without_a_raw_history_scan(
-    startup, setup_right, tmp_path, monkeypatch, delay_overview
+    startup, setup_right, monkeypatch, delay_preview
 ):
-    """The dashboard starts with metadata, two bounded reads and a saved overview."""
+    """The dashboard starts with metadata, three bounded reads."""
     ds, source, _, store = setup_right
     client = source.client
-    monkeypatch.setattr(
-        client, "_view_handle", lambda *_: SimpleNamespace(store_uri="source")
-    )
-    monkeypatch.setenv("ZF_TIMESERIES_OVERVIEW_DIR", str(tmp_path))
-    grouped = tmp_path / "generation-source.zarr"
-    ds.to_zarr(grouped, group="sites", consolidated=False)
-    monkeypatch.setattr(
-        client, "_overview_source", lambda handle: (handle.store_uri, LocalStore(grouped, read_only=True))
-    )
-    client.generate_timeseries_overview("local", "/sites", "temp", tmp_path, bins=8)
     store.reads.clear()
     fake_client = startup.data.client
     startup.reads.map.result["marker_meta"][1]["entity_index"] = 0
@@ -216,32 +205,26 @@ def test_startup_loads_each_pane_without_a_raw_history_scan(
     )
     monkeypatch.setattr(
         fake_client,
-        "get_timeseries_overview_data",
-        client.get_timeseries_overview_data,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        fake_client,
         "get_timeseries_window_data",
         client.get_timeseries_window_data,
         raising=False,
     )
-    overview_started, release = threading.Event(), threading.Event()
-    if not delay_overview:
+    preview_started, release = threading.Event(), threading.Event()
+    if not delay_preview:
         release.set()
     views = []
     wrap_pane = composed._line_pane
 
-    def blocked_overview(*args, **kwargs):
-        overview_started.set()
+    def blocked_preview(*args, **kwargs):
+        preview_started.set()
         assert release.wait(5)
-        return client.get_timeseries_overview_data(*args, **kwargs)
+        return client.get_timeseries_preview(*args, **kwargs)
 
     def attach_view(view):
         views.append(view)
         return wrap_pane(view)
 
-    monkeypatch.setattr(fake_client, "get_timeseries_overview_data", blocked_overview)
+    monkeypatch.setattr(fake_client, "get_timeseries_preview", blocked_preview, raising=False)
     monkeypatch.setattr(composed, "_line_pane", attach_view)
 
     async def run():
@@ -275,11 +258,11 @@ def test_startup_loads_each_pane_without_a_raw_history_scan(
                     # Only the application callback needs to run on this unscheduled test document.
                     if getattr(callback, "__name__", "") == "_on_session_destroyed":
                         callback(None)
-            assert overview_started.is_set()
-            if delay_overview:
+            assert preview_started.is_set()
+            if delay_preview:
                 assert ready["left"] >= max(ready["mid"], ready["right"])
             counts = [len(_curves(view)[0]) for view in (left, mid, right)]
-            assert counts[0] <= 4 * 8 + 5
+            assert 0 < counts[0] <= 12 * 16 + 11
             assert counts[1] > counts[2] > 0
             reads, size = store.chunk_reads("temp")
             keys = {key for key, _ in store.reads if key.startswith("temp/c/")}
@@ -287,7 +270,7 @@ def test_startup_loads_each_pane_without_a_raw_history_scan(
             assert 0 < len(keys) < full
             assert "series" not in startup.selections[0].sites[0]
             print(
-                f"local startup delayed_overview={delay_overview} shell={shell_ready:.3f}s first={ready} samples={counts} "
+                f"local startup delayed_preview={delay_preview} shell={shell_ready:.3f}s first={ready} samples={counts} "
                 f"measurement_GETs={reads} bytes={size} distinct_chunks={len(keys)}/{full}"
             )
             store.reads.clear()

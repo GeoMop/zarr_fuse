@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import logging
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from math import prod
 from operator import index
-from os import getenv
 from pathlib import Path
 from threading import Lock
 from typing import Any, Dict, Optional
@@ -15,8 +14,6 @@ from typing import Any, Dict, Optional
 import numpy as np
 import pandas as pd
 import xarray as xr
-from zarr.abc.store import Store
-from zarr.storage import ZipStore
 
 import zarr_fuse as zf
 from dashboard.config import (
@@ -28,10 +25,9 @@ from dashboard.config import (
     resolve_schema_fields,
 )
 from dashboard.perf_summary import count, stage
-from dashboard.timeseries_overview import overview_path, write_overview
-from zarr_fuse.zarr_storage import _zarr_fuse_options, _zarr_store_open
 
-logger = logging.getLogger(__name__)
+YEAR_PREVIEW_MAX_GETS = 24
+YEAR_PREVIEW_MAX_DECODED_BYTES = 16 * 1024**2
 
 
 @dataclass
@@ -57,9 +53,8 @@ class _TimeseriesWindowCache:
     def __init__(self) -> None:
         self.lock = Lock()
         self.groups: dict[
-            tuple[str, str], tuple[xr.Dataset, SchemaFieldsConfig, pd.DatetimeIndex]
+            tuple[str, str, bool], tuple[xr.Dataset, SchemaFieldsConfig, pd.DatetimeIndex]
         ] = {}
-        self.overviews: dict[tuple[str, str, str], xr.Dataset | None] = {}
         self.windows: OrderedDict[tuple, xr.DataArray] = OrderedDict()
 
 
@@ -480,8 +475,10 @@ class LocalClient:
         cache: _TimeseriesWindowCache,
         view_name: str,
         group_path: str,
+        *,
+        backend_indexing: bool = False,
     ) -> tuple[xr.Dataset, SchemaFieldsConfig, pd.DatetimeIndex]:
-        group_key = (view_name, group_path)
+        group_key = (view_name, group_path, backend_indexing)
         with stage("timeseries_window.metadata"):
             with cache.lock:
                 group = cache.groups.get(group_key)
@@ -492,7 +489,13 @@ class LocalClient:
                     raise ValueError(
                         f"No schema field mapping for group {group_path!r}"
                     )
-                ds = self._get_group(view_name, group_path).dataset
+                node = self._get_group(view_name, group_path)
+                if backend_indexing:
+                    ds = xr.open_zarr(
+                        node.store, group=node.group_path.strip("/") or None, chunks=None, consolidated=False
+                    )
+                else:
+                    ds = node.dataset
                 time_index = ds.indexes.get(fields.time)
                 if not isinstance(time_index, pd.DatetimeIndex):
                     raise ValueError(
@@ -507,39 +510,6 @@ class LocalClient:
             else:
                 count("timeseries_window.metadata_hit")
         return group
-
-    def _overview(self, cache, view_name, group_path, array) -> xr.Dataset | None:
-        directory = getenv("ZF_TIMESERIES_OVERVIEW_DIR")
-        if not directory:
-            return None
-        key = (view_name, group_path, array.name)
-        with cache.lock:
-            if key in cache.overviews:
-                return cache.overviews[key]
-        path = overview_path(
-            Path(directory),
-            getenv("ZF_STORE_URL", self._view_handle(view_name).store_uri),
-            group_path,
-            array,
-        )
-        summary = None
-        if path.is_dir():
-            try:
-                candidate = xr.open_zarr(path, chunks=None, consolidated=False)
-                if {
-                    "available",
-                    "start",
-                    "length",
-                    "timestamp",
-                    "value",
-                } <= candidate.data_vars.keys():
-                    summary = candidate
-            except (OSError, ValueError, KeyError):
-                logger.warning(
-                    "Cannot open time-series overview %s", path, exc_info=True
-                )
-        with cache.lock:
-            return cache.overviews.setdefault(key, summary)
 
     def get_timeseries_site_metadata(
         self,
@@ -576,17 +546,6 @@ class LocalClient:
         single_trace = fields.vertical not in array.dims
         # Depth 0 is the selection-table position of a depthless measurement.
         depths = [0.0] if single_trace else ds[fields.vertical].values
-        summary = self._overview(cache, view_name, group_path, array)
-        availability = None
-        if summary is not None:
-            try:
-                known = summary.available.isel(entity_position=entity_index).values
-                if len(known) == len(depths):
-                    availability = known
-            except (OSError, ValueError, KeyError, IndexError):
-                logger.warning(
-                    "Cannot load overview availability for %s", variable, exc_info=True
-                )
         name = ds[fields.entity].isel({fields.entity: entity_index}).values.item()
         if times.tz is not None:
             times = times.tz_convert("UTC").tz_localize(None)
@@ -596,78 +555,103 @@ class LocalClient:
             "borehole_name": str(name),
             "depths": depths,
             "times": times[[0, -1]] if len(times) else times,
-            "availability": availability,
             "single_trace": single_trace,
         }
 
-    def get_timeseries_overview_data(
+    def get_timeseries_preview(
         self,
         view_name: str,
         group_path: str,
         *,
         variable: str,
-        entity_index: int,
-        depth_indices: tuple[int, ...],
-        start: pd.Timestamp,
-        end: pd.Timestamp,
-    ) -> dict[int, tuple[pd.DatetimeIndex, np.ndarray]] | None:
-        """Return persisted traces or None if no matching source snapshot exists."""
-        cache = self._timeseries_window_cache
-        group_path = group_path.strip("/")
-        ds, _, _ = self._timeseries_group(cache, view_name, group_path)
-        summary = self._overview(cache, view_name, group_path, ds[variable])
-        if summary is None:
-            return None
-        spans = summary[["start", "length"]].isel(
-            entity_position=entity_index, depth_position=list(depth_indices)
+        start: str | datetime | np.datetime64,
+        end: str | datetime | np.datetime64,
+        sites: dict[int, tuple[int, ...] | None],
+        max_gets: int = YEAR_PREVIEW_MAX_GETS,
+        max_decoded_bytes: int = YEAR_PREVIEW_MAX_DECODED_BYTES,
+        cancelled: Callable[[], bool] = lambda: False,
+    ) -> tuple[dict[int, list[xr.DataArray]], str]:
+        """Read a chunk-budgeted year viewport and return separate runs for each site."""
+        if not sites or cancelled():
+            return {}, ""
+        ds, fields, time_index = self._timeseries_group(
+            self._timeseries_window_cache, view_name, group_path.strip("/"), backend_indexing=True
         )
-        result = {}
-        for depth, offset, size in zip(
-            depth_indices, spans.start.values, spans.length.values
+        array = ds[variable]
+        stored = array.encoding.get("chunks")
+        if (
+            not isinstance(stored, tuple)
+            or len(stored) != array.ndim
+            or min(stored, default=0) <= 0
+            or array.encoding.get("shards") is not None
+            or array.dtype.kind not in "biuf"
+            or not {fields.time, fields.entity} <= set(array.dims)
+            or set(array.dims) - {fields.time, fields.entity, fields.vertical}
         ):
-            points = summary.isel(point=slice(offset, offset + size))
-            times = pd.DatetimeIndex(points.timestamp.values)
-            visible = slice(bisect_left(times, start), bisect_right(times, end))
-            result[depth] = (times[visible], points.value.isel(point=visible).values)
-        return result
+            return {}, "Preview unavailable for this chunk layout"
 
-    def _overview_source(self, handle: ViewHandle) -> tuple[str, Store]:
-        """Resolve the configured source without the write-capable Node initializer."""
-        schema = zf.schema.deserialize(handle.schema_path)
-        schema.ds.ATTRS["STORE_URL"] = handle.store_uri
-        options = _zarr_fuse_options(schema)
-        uri = options["STORE_URL"]
-        if uri.startswith("zip://"):
-            return uri, ZipStore(uri.removeprefix("zip://"), mode="r")
-        return uri, _zarr_store_open(options).with_read_only(True)
+        chunks = dict(zip(array.dims, stored))
+        start, end = _utc_bounds(start, end)
+        if time_index.tz is not None:
+            start, end = start.tz_localize("UTC"), end.tz_localize("UTC")
+        first, last = bisect_left(time_index, start), bisect_right(time_index, end)
+        if first >= last:
+            return {}, ""
 
-    def generate_timeseries_overview(
-        self,
-        view_name: str,
-        group_path: str,
-        variable: str,
-        directory: Path,
-        *,
-        bins: int = 750,
-    ) -> Path:
-        """Preprocess one variable into a new sidecar, leaving the source store read-only."""
-        group_path = group_path.strip("/")
-        fields = resolve_schema_fields(self._view_config(view_name).schema, group_path)
-        if fields is None:
-            raise ValueError(f"No schema field mapping for group {group_path!r}")
-        uri, store = self._overview_source(self._view_handle(view_name))
-        with store, xr.open_zarr(store, group=group_path, consolidated=False) as ds:
-            array = ds[variable]
-            destination = overview_path(directory, uri, group_path, array)
-            write_overview(
-                array,
-                time_dim=fields.time,
-                entity_dim=fields.entity,
-                depth_dim=fields.vertical,
-                destination=destination,
-                bins=bins,
-            )
-        return destination
+        # Group sites that share a storage chunk so we only decode that chunk once.
+        groups: dict[int, list[int]] = {}
+        for entity in sites:
+            if not 0 <= entity < array.sizes[fields.entity]:
+                raise IndexError(f"Invalid entity index {entity} for {variable!r}")
+            groups.setdefault(entity // chunks[fields.entity], []).append(entity)
+
+        depth_dim = fields.vertical
+        selections = []
+        gets_per_block = 0
+        for entities in groups.values():
+            selectors = {fields.entity: entities}
+            if depth_dim in chunks:
+                depth_count = array.sizes[depth_dim]
+                depths = sorted({
+                    depth for entity in entities
+                    for depth in (range(depth_count) if sites[entity] is None else sites[entity])
+                })
+                if any(not 0 <= depth < depth_count for depth in depths):
+                    raise IndexError(f"Invalid depth indices for {variable!r}")
+                selectors[depth_dim] = depths
+                gets_per_block += len({depth // chunks[depth_dim] for depth in depths})
+            else:
+                gets_per_block += 1
+            selections.append(selectors)
+        if not gets_per_block:
+            return {}, ""
+
+        time_chunk = chunks[fields.time]
+        stored_dtype = np.dtype(array.encoding.get("dtype", array.dtype))
+        bytes_per_chunk = prod(stored) * max(array.dtype.itemsize, stored_dtype.itemsize)
+        allowed_blocks = min(max_gets, max_decoded_bytes // bytes_per_chunk) // gets_per_block
+        runs, sampled = _preview_time_slices(first, last, time_chunk, allowed_blocks)
+        if not runs:
+            return {}, "Selection exceeds read budget"
+
+        count("timeseries.preview.estimated_gets", gets_per_block * sum(
+            (run.stop - 1) // time_chunk - run.start // time_chunk + 1 for run in runs
+        ))
+        parts: dict[int, list[xr.DataArray]] = {entity: [] for entity in sites}
+        for run in runs:
+            for selectors in selections:
+                if cancelled():
+                    return {}, ""
+                with stage("timeseries_window.read"):
+                    loaded = array.isel({fields.time: run, **selectors}).load()
+                depths = selectors.get(depth_dim, [])
+                depth_positions = {depth: pos for pos, depth in enumerate(depths)}
+                for pos, entity in enumerate(selectors[fields.entity]):
+                    part = loaded.isel({fields.entity: pos})
+                    if depth_dim in chunks and sites[entity] is not None:
+                        part = part.isel({depth_dim: [depth_positions[depth] for depth in sites[entity]]})
+                    parts[entity].append(part)
+        return parts, "Sampled preview" if sampled else ""
 
     def get_timeseries_window_data(
         self,
@@ -695,15 +679,7 @@ class LocalClient:
         cache = self._timeseries_window_cache
         group_path = group_path.strip("/")
         group_key = (view_name, group_path)
-        start, end = (pd.Timestamp(bound) for bound in (start, end))
-        if pd.isna(start) or pd.isna(end):
-            raise ValueError("Window bounds cannot be NaT")
-        start, end = (
-            bound.tz_convert("UTC").tz_localize(None) if bound.tzinfo else bound
-            for bound in (start, end)
-        )
-        if start > end:
-            raise ValueError("Window start must be at or before end")
+        start, end = _utc_bounds(start, end)
 
         entity_index = index(entity_index)
         depths = None if depth_indices is None else tuple(map(index, depth_indices))
@@ -758,6 +734,46 @@ class LocalClient:
             if len(cache.windows) > cache.MAX_WINDOWS:
                 cache.windows.popitem(last=False)
         return _copy_timeseries_window(result)
+
+
+def _utc_bounds(start, end) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """Normalize and validate window bounds, interpreting naive inputs as UTC."""
+    start, end = (pd.Timestamp(bound) for bound in (start, end))
+    if pd.isna(start) or pd.isna(end):
+        raise ValueError("Window bounds cannot be NaT")
+    start, end = (
+        bound.tz_convert("UTC").tz_localize(None) if bound.tzinfo else bound
+        for bound in (start, end)
+    )
+    if start > end:
+        raise ValueError("Window start must be at or before end")
+    return start, end
+
+
+def _preview_time_slices(
+    first: int, last: int, chunk: int, budget: int
+) -> tuple[list[slice], bool]:
+    """Choose evenly spaced storage blocks and merge neighboring selections."""
+    first_block = first // chunk
+    last_block = (last - 1) // chunk
+    blocks = last_block - first_block + 1
+    if blocks <= budget:
+        return [slice(first, last)], False
+    if budget <= 0:
+        return [], True
+    if budget == 1:
+        chosen = [last_block]
+    else:
+        chosen = [first_block + i * (blocks - 1) // (budget - 1) for i in range(budget)]
+    runs: list[slice] = []
+    for block in chosen:
+        start = max(first, block * chunk)
+        stop = min(last, (block + 1) * chunk)
+        if runs and runs[-1].stop == start:
+            runs[-1] = slice(runs[-1].start, stop)
+        else:
+            runs.append(slice(start, stop))
+    return runs, True
 
 
 def _to_json_floats(values: Any) -> list:

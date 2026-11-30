@@ -12,7 +12,7 @@ from holoviews import streams
 from dashboard.config import _resolve_fields_for_group_raw
 from dashboard.perf_summary import Timer, count, measure_operation, stage
 from dashboard.profiling import operation, time_stage
-from dashboard.timeseries_overview import extrema_indices
+from dashboard.timeseries_sampling import extrema_indices
 from dashboard.timeseries_requests import (
     SiteWindow,
     TimeseriesWindow,
@@ -32,10 +32,6 @@ class MapClickOperation:
     def active(self) -> bool:
         """Whether a map read owns the click guard."""
         return self.active_generation is not None
-
-
-def _site_metadata(figure: dict) -> dict:
-    return {key: figure[key] for key in ("availability", "single_trace") if key in figure}
 
 
 def fetch_registered_site_payload(
@@ -86,7 +82,7 @@ def fetch_registered_site_payload(
         "resolved_index": resolved_index,
         "times": times,
         "depths": depths,
-        **_site_metadata(figure),
+        "single_trace": figure.get("single_trace"),
     }
 
 
@@ -282,7 +278,7 @@ def build_timeseries_views(
                     entity_index,
                     times=times,
                     depths=depths,
-                    **_site_metadata(fig),
+                    single_trace=fig.get("single_trace"),
                 )
             else:
                 selection_state.add_site(
@@ -290,7 +286,7 @@ def build_timeseries_views(
                     site_id=site_id,
                     depths=depths,
                     times=times,
-                    **_site_metadata(fig),
+                    single_trace=fig.get("single_trace"),
                 )
         return entity_index
 
@@ -519,17 +515,11 @@ def build_timeseries_views(
             _center_time = times.min() + 0.95 * (times.max() - times.min())
         viewport, home, full = plot_viewport(view, times, _center_time, x_range)
         sites, requests = selected_sites()
-        overview = view == "left" and (
-            viewport == full or viewport[1] - viewport[0] > mid_span
-        )
-        # A coarse summary covers the whole history and can be reused across overview pans.
-        bounds = full if overview else viewport
         traces, status = controller.request(
-            bounds,
+            viewport,
             requests,
             time_dim,
             fields_config.get("vertical"),
-            overview=overview,
         )
         with stage(f"timeseries.{view}_window.plot"):
             overlay, ylim = build_curves(
@@ -537,8 +527,7 @@ def build_timeseries_views(
                 requests,
                 sites,
                 traces,
-                reduce_dense=view == "mid"
-                or (view == "left" and not overview and not status),
+                reduce_dense=view in ("mid", "left"),
             )
         overlay = overlay * hv.VLine(_center_time).opts(color="red", line_width=2)
         span = {"mid": mid_span, "right": right_span}.get(view)
@@ -602,7 +591,7 @@ def build_timeseries_views(
                 entity_index,
                 times=payload["times"],
                 depths=payload["depths"],
-                **_site_metadata(payload),
+                single_trace=payload.get("single_trace"),
             )
         if not filled:
             return None

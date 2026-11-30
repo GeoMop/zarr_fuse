@@ -29,6 +29,7 @@ def source(tmp_path, monkeypatch, request):
             "temp": (("time", "site", "depth"), values),
             "reordered": (("depth", "time", "site"), values.transpose(2, 0, 1)),
             "air": (("time", "site"), values[:, :, 0]),
+            "sharded": (("time", "site"), values[:, :, 0]),
             "unsorted": ("other_time", times[[1, 0, 2, 3, 4, 5, 6, 7]]),
         },
         coords={"time": times, "site": ["A", "B"], "depth": [5.0, 10.0, 20.0]},
@@ -43,7 +44,8 @@ def source(tmp_path, monkeypatch, request):
         encoding={
             "temp": {"chunks": (3, 1, 2)},
             "reordered": {"chunks": (2, 3, 1)},
-            "air": {"chunks": (3, 1)},
+            "air": {"chunks": (3, 2)},
+            "sharded": {"chunks": (3, 1), "shards": (6, 1)},
         },
     )
     schema = SchemaConfig(
@@ -56,6 +58,8 @@ def source(tmp_path, monkeypatch, request):
     opens = []
 
     class Group:
+        group_path = "sensors"
+
         @property
         def dataset(self):
             opens.append("open")
@@ -63,6 +67,7 @@ def source(tmp_path, monkeypatch, request):
                 store, group="sensors", consolidated=False, chunks=request.param
             )
 
+    Group.store = store
     monkeypatch.setattr(LocalClient, "_get_group", lambda self, view, group: Group())
     with store:
         yield LocalClient(Path("unused.yaml")), ds, store, opens
@@ -76,6 +81,60 @@ def _request(client, **kwargs):
         "end": "2024-01-01T00:09:00",
     }
     return client.get_timeseries_window_data("test", "/sensors", **(args | kwargs))
+
+
+def test_year_preview_counts_storage_chunks_and_preserves_selected_values(source):
+    client, ds, store, _ = source
+    result, status = client.get_timeseries_preview(
+        "test", "/sensors", variable="reordered", start=ds.time.values[0],
+        end=ds.time.values[-1], sites={1: (2, 0)}, max_gets=4,
+    )
+
+    assert status == "Sampled preview"
+    assert len(result[1]) == 2
+    for part, positions in zip(result[1], (slice(0, 3), slice(6, 8))):
+        xr.testing.assert_identical(
+            part, ds.reordered.isel(time=positions, site=1, depth=[2, 0])
+        )
+    assert store.chunk_reads("sensors/reordered")[0] == 4
+    assert all("/c/" not in key or key.split("/")[-2] != "1"
+               for key, _ in store.reads if key.startswith("sensors/reordered/"))
+
+
+def test_year_preview_refines_across_duplicate_boundary(source):
+    client, ds, store, _ = source
+    result, status = client.get_timeseries_preview(
+        "test", "/sensors", variable="air", start=ds.time.values[2],
+        end=ds.time.values[3], sites={0: None, 1: None}, max_gets=4,
+    )
+
+    assert status == ""
+    for site in result:
+        xr.testing.assert_identical(result[site][0], ds.air.isel(time=slice(2, 4), site=site))
+    assert store.chunk_reads("sensors/air")[0] == 2  # Both sites share each time block.
+
+
+def test_year_preview_honors_memory_budget_without_reading(source):
+    client, ds, store, _ = source
+    result, status = client.get_timeseries_preview(
+        "test", "/sensors", variable="temp", start=ds.time.values[0],
+        end=ds.time.values[-1], sites={0: (0,)}, max_decoded_bytes=1,
+    )
+
+    assert result == {}
+    assert status == "Selection exceeds read budget"
+    assert store.chunk_reads("sensors/temp") == (0, 0)
+
+
+def test_year_preview_rejects_unknown_storage_cost_without_a_raw_scan(source):
+    client, ds, store, _ = source
+    result, status = client.get_timeseries_preview(
+        "test", "/sensors", variable="sharded", start=ds.time.values[0],
+        end=ds.time.values[-1], sites={0: None},
+    )
+    assert result == {}
+    assert status == "Preview unavailable for this chunk layout"
+    assert store.chunk_reads("sensors/sharded") == (0, 0)
 
 
 @pytest.mark.parametrize("variable", ["temp", "reordered"])

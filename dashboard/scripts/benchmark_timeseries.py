@@ -6,9 +6,8 @@
 
 Cold opens a fresh store and dataset. Warm repeats on that same dataset.
 The dashboard payload cache and OS cache flushing are outside this benchmark.
-Use --compare-readers to measure LocalClient reads at history, month, and day scales.
-In that mode, repeat uses the payload cache and metadata-warm changes a bound
-to keep the selection off the payload cache.
+Use --compare-readers to measure LocalClient reads, including the year preview and zoom.
+Exact window repeats can use the payload cache. Preview repeats reuse metadata.
 """
 
 from __future__ import annotations
@@ -26,7 +25,7 @@ import zarr
 from zarr.storage import LocalStore, WrapperStore, ZipStore
 
 from dashboard.config import SchemaConfig, SchemaFieldsConfig
-from dashboard.data import LocalClient
+from dashboard.data import YEAR_PREVIEW_MAX_GETS, LocalClient
 from dashboard.perf_summary import count, measure_operation
 from dashboard.profiling import profiling_enabled, time_stage
 
@@ -154,6 +153,15 @@ def _compare_readers(
         ),
     )
 
+    class BenchmarkGroup:
+        def __init__(self, store: CountingStore, group_path: str) -> None:
+            self.store = store
+            self.group_path = group_path
+
+        @property
+        def dataset(self) -> xr.Dataset:
+            return xr.open_zarr(self.store, group=self.group_path, consolidated=False)
+
     class BenchmarkClient(LocalClient):
         def __init__(self, store: CountingStore) -> None:
             super().__init__(args.store)
@@ -163,8 +171,7 @@ def _compare_readers(
             return SimpleNamespace(schema=schema)
 
         def _get_group(self, view_name, group_path):
-            ds = xr.open_zarr(self.store, group=group_path, consolidated=False)
-            return SimpleNamespace(dataset=ds)
+            return BenchmarkGroup(self.store, group_path)
 
     with (
         open_store() as store,
@@ -179,9 +186,10 @@ def _compare_readers(
         "entity_index": args.entity_index,
     }
     print("window/cache        samples  GETs     bytes  request (ms)")
-    for window in ("history", "month", "day"):
+    for window in ("history", "preview", "year-zoom", "month", "day"):
         results = {label: [] for label in ("cold", "repeat")}
-        start, end = _window_bounds(time_index, window)
+        bounds_name = {"preview": "history", "year-zoom": "day"}.get(window, window)
+        start, end = _window_bounds(time_index, bounds_name)
         results["metadata-warm"] = []
         for _ in range(args.repeats):
             with open_store() as store:
@@ -197,10 +205,18 @@ def _compare_readers(
                                 if cache == "metadata-warm"
                                 else end
                             )
-                            result = client.get_timeseries_window_data(
-                                **timeseries_args, start=start, end=request_end
-                            )
-                            size = result.sizes[args.time]
+                            if window in ("preview", "year-zoom"):
+                                result, _ = client.get_timeseries_preview(
+                                    "benchmark", args.group, variable=args.variable,
+                                    start=start, end=request_end, sites={args.entity_index: None},
+                                    max_gets=args.preview_max_gets,
+                                )
+                                size = sum(part.sizes[args.time] for part in result.get(args.entity_index, ()))
+                            else:
+                                result = client.get_timeseries_window_data(
+                                    **timeseries_args, start=start, end=request_end
+                                )
+                                size = result.sizes[args.time]
                             elapsed_ms = timer.elapsed() * 1000
                         gets, read_bytes = store.chunk_reads(array_path)
                         count("measurement.gets", gets)
@@ -225,12 +241,15 @@ def main() -> None:
     parser.add_argument("--entity-index", type=int, default=0)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--compare-readers", action="store_true")
+    parser.add_argument("--preview-max-gets", type=int, default=YEAR_PREVIEW_MAX_GETS)
     args = parser.parse_args()
     args.group = args.group.strip("/")
     if not profiling_enabled():
         parser.error("set DASHBOARD_PROFILE=1 before running this benchmark")
     if args.repeats < 1:
         parser.error("--repeats must be positive")
+    if args.preview_max_gets < 1:
+        parser.error("--preview-max-gets must be positive")
 
     def open_store() -> CountingStore:
         if args.store.suffix == ".zip":
