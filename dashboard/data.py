@@ -1,15 +1,23 @@
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass
+from datetime import datetime
+from math import prod
+from operator import index
 from pathlib import Path
+from threading import Lock
 from typing import Any, Dict, Optional
 
 import numpy as np
 import pandas as pd
 import xarray as xr
-import zarr_fuse as zf
 
+import zarr_fuse as zf
 from dashboard.config import (
+    SchemaFieldsConfig,
     find_view_file,
     load_view_config,
     load_views,
@@ -17,6 +25,10 @@ from dashboard.config import (
     resolve_schema_fields,
 )
 from dashboard.perf_summary import count, stage
+
+YEAR_PREVIEW_MAX_GETS = 24
+YEAR_PREVIEW_MAX_DECODED_BYTES = 16 * 1024**2
+YEAR_PREVIEW_PERCENT = 20
 
 
 @dataclass
@@ -34,23 +46,100 @@ class ViewHandle:
     store_uri: str
 
 
+PreviewParts = dict[int, list[xr.DataArray]]
+
+
+@dataclass(frozen=True)
+class OverviewBlock:
+    """A time block and the selected values it contributes to an overview."""
+
+    positions: slice
+    parts: dict[int, xr.DataArray]
+    from_preview: bool = False
+    complete: bool = False
+
+
+@dataclass(frozen=True)
+class _TimeseriesChunkPlan:
+    array: xr.DataArray
+    fields: SchemaFieldsConfig
+    time_index: pd.DatetimeIndex
+    first: int
+    last: int
+    time_chunk: int
+    blocks_per_batch: int
+    gets_per_block: int
+    selections: list[dict[str, list[int]]]
+    sites: dict[int, tuple[int, ...] | None]
+
+    def read(self, run: slice, cancelled: Callable[[], bool]) -> dict[int, xr.DataArray]:
+        """Load a single time batch, sharing chunks between nearby boreholes."""
+        parts: dict[int, xr.DataArray] = {}
+        depth_dim = self.fields.vertical
+        entity_dim = self.fields.entity
+        for selectors in self.selections:
+            if cancelled():
+                return {}
+            with stage("timeseries_window.read"):
+                loaded = self.array.isel({self.fields.time: run, **selectors}).load()
+            depth_positions = {
+                depth: pos for pos, depth in enumerate(selectors.get(depth_dim, []))
+            }
+            for pos, entity in enumerate(selectors[entity_dim]):
+                part = loaded.isel({entity_dim: pos})
+                depths = self.sites[entity]
+                if depth_dim in selectors and depths is not None:
+                    part = part.isel({depth_dim: [depth_positions[depth] for depth in depths]})
+                parts[entity] = part
+        return parts
+
+
+OverviewPreview = tuple[_TimeseriesChunkPlan, list[slice], PreviewParts]
+
+
+class _TimeseriesWindowCache:
+    """Group metadata and recent materialized windows for one cache generation."""
+
+    MAX_WINDOWS = 32
+
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.groups: dict[
+            tuple[str, str, bool], tuple[xr.Dataset, SchemaFieldsConfig, pd.DatetimeIndex]
+        ] = {}
+        self.windows: OrderedDict[tuple, xr.DataArray] = OrderedDict()
+
+
+def _copy_timeseries_window(window: xr.DataArray) -> xr.DataArray:
+    copied = window.copy(deep=True)
+    # Rebuild indexed coordinate variables from the copied indexes. xarray's
+    # deep copy can leave those variables backed by the original index buffers.
+    coordinates = dict(copied.coords.variables)
+    for coordinate_index, variables in copied.xindexes.group_by_index():
+        coordinates.update(coordinate_index.create_variables(variables))
+    return xr.DataArray(
+        copied.variable,
+        coords=xr.Coordinates(coordinates, indexes=copied.xindexes),
+        name=copied.name,
+    )
+
+
 class LocalClient:
     def __init__(self, views_path: Path):
         self.views_path = Path(views_path).expanduser().resolve()
         self.base_dir = self.views_path.parent.parent
         self._nodes: Dict[str, Any] = {}
         self._map_data_cache: Dict[str, Any] = {}
-        self._timeseries_cache: Dict[str, Any] = {}
+        self._timeseries_window_cache = _TimeseriesWindowCache()
 
-    def clear_cache(self):
+    def clear_cache(self) -> None:
         """Replace the active caches so in-flight requests cannot repopulate them.
 
-        Requests capture the cache dictionary they start with, so replacing the
-        attribute here leaves any in-flight request writing to the old, detached
-        dictionary instead of the new active one.
+        Requests capture their cache at entry and can finish writing to that
+        detached cache after a clear.
         """
         self._map_data_cache = {}
-        self._timeseries_cache = {}
+        self._timeseries_window_cache = _TimeseriesWindowCache()
         print("[cache] Cleared all caches")
 
     def get_views(self) -> Dict[str, Any]:
@@ -433,141 +522,372 @@ class LocalClient:
         cache[cache_key] = result
         return result
 
-    def get_timeseries_data(
+    def _timeseries_group(
         self,
-        view_name: str | None,
+        cache: _TimeseriesWindowCache,
+        view_name: str,
         group_path: str,
-        lat: float,
-        lon: float,
-        variable: str | None = None,
-        entity_index: int | None = None,
-    ) -> dict[str, Any]:
-        with stage("get_timeseries_data"):
-            return self._get_timeseries_data(
-                view_name, group_path, lat, lon, variable, entity_index
-            )
+        *,
+        backend_indexing: bool = False,
+    ) -> tuple[xr.Dataset, SchemaFieldsConfig, pd.DatetimeIndex]:
+        group_key = (view_name, group_path, backend_indexing)
+        with stage("timeseries_window.metadata"):
+            with cache.lock:
+                group = cache.groups.get(group_key)
+            if group is None:
+                view = self._view_config(view_name)
+                fields = resolve_schema_fields(view.schema, group_path)
+                if fields is None:
+                    raise ValueError(
+                        f"No schema field mapping for group {group_path!r}"
+                    )
+                node = self._get_group(view_name, group_path)
+                if backend_indexing:
+                    ds = xr.open_zarr(
+                        node.store, group=node.group_path.strip("/") or None, chunks=None, consolidated=False
+                    )
+                else:
+                    ds = node.dataset
+                time_index = ds.indexes.get(fields.time)
+                if not isinstance(time_index, pd.DatetimeIndex):
+                    raise ValueError(
+                        f"{fields.time!r} must be a decoded datetime dimension coordinate"
+                    )
+                if time_index.hasnans or not time_index.is_monotonic_increasing:
+                    raise ValueError(
+                        f"{fields.time!r} must be ascending and contain no NaT"
+                    )
+                with cache.lock:
+                    group = cache.groups.setdefault(group_key, (ds, fields, time_index))
+            else:
+                count("timeseries_window.metadata_hit")
+        return group
 
-    def _get_timeseries_data(
+    def get_timeseries_site_metadata(
         self,
-        view_name: str | None,
+        view_name: str,
         group_path: str,
-        lat: float,
-        lon: float,
-        variable: str | None = None,
-        entity_index: int | None = None,
+        *,
+        variable: str,
+        entity_index: int | None,
+        lat: float = 0.0,
+        lon: float = 0.0,
     ) -> dict[str, Any]:
-        # Capture the active cache once; a concurrent clear_cache() replaces the
-        # attribute, so this request must keep using the dictionary it started
-        # with for both lookup and insertion.
-        cache = self._timeseries_cache
-        # Check cache first - using location as part of key since timeseries is location-specific
-        # Use higher precision here so nearby boreholes do not collapse
-        # to the same cache entry when coordinates differ only slightly.
-        cache_key = f"{view_name}:{group_path}:{variable}:{lat:.8f}:{lon:.8f}:{entity_index}"
-        if cache_key in cache:
-            cached = cache[cache_key]
-            print(f"[cache] get_timeseries_data: cache hit for {variable}")
-            count("timeseries.cache_hit")
-            return cached
-            
-        view = self._view_config(view_name)
-        fields = resolve_schema_fields(view.schema, group_path)
+        """Describe a time-series site or return an error status for a static variable."""
+        cache = self._timeseries_window_cache
+        group_path = group_path.strip("/")
+        ds, fields, times = self._timeseries_group(cache, view_name, group_path)
+        array = ds[variable]
+        if fields.time not in array.dims or fields.entity not in array.dims:
+            return {"status": "error"}
 
-        variable = variable or view.defaults.display_variable
-        lat_field = fields.lat if fields else None
-        lon_field = fields.lon if fields else None
-        time_field = fields.time if fields else None
-        depth_field = fields.vertical if fields else None
-        entity_field = fields.entity if fields else None
+        if entity_index is None:
 
-        if not variable:
-            return {"status": "error", "reason": "No default display variable configured"}
+            def coordinate(name):
+                field = ds[name]
+                return field.isel(
+                    {dim: 0 for dim in field.dims if dim != fields.entity}
+                ).values
 
-        if not lat_field or not lon_field or not time_field:
-            return {
-                "status": "error",
-                "reason": "lat/lon/time mapping is not fully configured for this group",
+            distances = (coordinate(fields.lat) - lat) ** 2 + (
+                coordinate(fields.lon) - lon
+            ) ** 2
+            entity_index = int(np.nanargmin(distances))
+        if not 0 <= entity_index < array.sizes[fields.entity]:
+            raise IndexError(f"Invalid entity index {entity_index} for {variable!r}")
+        single_trace = fields.vertical not in array.dims
+        # Depth 0 is the selection-table position of a depthless measurement.
+        depths = [0.0] if single_trace else ds[fields.vertical].values
+        name = ds[fields.entity].isel({fields.entity: entity_index}).values.item()
+        if times.tz is not None:
+            times = times.tz_convert("UTC").tz_localize(None)
+        return {
+            "status": "success",
+            "borehole_index": entity_index,
+            "borehole_name": str(name),
+            "depths": depths,
+            "times": times[[0, -1]] if len(times) else times,
+            "single_trace": single_trace,
+        }
+
+    def _plan_timeseries_chunks(
+        self,
+        view_name: str,
+        group_path: str,
+        variable: str,
+        start: str | datetime | np.datetime64,
+        end: str | datetime | np.datetime64,
+        sites: dict[int, tuple[int, ...] | None],
+        max_gets: int,
+        max_decoded_bytes: int,
+    ) -> _TimeseriesChunkPlan | str:
+        """Resolve the time slice and count the chunks touched by each time block."""
+        ds, fields, time_index = self._timeseries_group(
+            self._timeseries_window_cache, view_name, group_path.strip("/"), backend_indexing=True
+        )
+        array = ds[variable]
+        stored = array.encoding.get("chunks")
+        if (
+            not isinstance(stored, tuple)
+            or len(stored) != array.ndim
+            or min(stored, default=0) <= 0
+            or array.encoding.get("shards") is not None
+            or array.dtype.kind not in "biuf"
+            or not {fields.time, fields.entity} <= set(array.dims)
+            or set(array.dims) - {fields.time, fields.entity, fields.vertical}
+        ):
+            return "Preview unavailable for this chunk layout"
+
+        chunks = dict(zip(array.dims, stored))
+        start, end = _utc_bounds(start, end)
+        if time_index.tz is not None:
+            start, end = start.tz_localize("UTC"), end.tz_localize("UTC")
+        first, last = bisect_left(time_index, start), bisect_right(time_index, end)
+        if first >= last:
+            return ""
+
+        # Group sites that share a storage chunk so we only decode that chunk once.
+        groups: dict[int, list[int]] = {}
+        for entity in sites:
+            if not 0 <= entity < array.sizes[fields.entity]:
+                raise IndexError(f"Invalid entity index {entity} for {variable!r}")
+            groups.setdefault(entity // chunks[fields.entity], []).append(entity)
+
+        depth_dim = fields.vertical
+        selections = []
+        gets_per_block = 0
+        for entities in groups.values():
+            selectors = {fields.entity: entities}
+            if depth_dim in chunks:
+                depth_count = array.sizes[depth_dim]
+                depths = sorted({
+                    depth for entity in entities
+                    for depth in (range(depth_count) if sites[entity] is None else sites[entity])
+                })
+                if any(not 0 <= depth < depth_count for depth in depths):
+                    raise IndexError(f"Invalid depth indices for {variable!r}")
+                selectors[depth_dim] = depths
+                gets_per_block += len({depth // chunks[depth_dim] for depth in depths})
+            else:
+                gets_per_block += 1
+            selections.append(selectors)
+        if not gets_per_block:
+            return ""
+
+        time_chunk = chunks[fields.time]
+        stored_dtype = np.dtype(array.encoding.get("dtype", array.dtype))
+        bytes_per_chunk = prod(stored) * max(array.dtype.itemsize, stored_dtype.itemsize)
+        allowed_blocks = min(max_gets, max_decoded_bytes // bytes_per_chunk) // gets_per_block
+        return _TimeseriesChunkPlan(
+            array, fields, time_index, first, last, time_chunk, allowed_blocks,
+            gets_per_block, selections, sites,
+        )
+
+    def get_timeseries_preview(
+        self,
+        view_name: str,
+        group_path: str,
+        *,
+        variable: str,
+        start: str | datetime | np.datetime64,
+        end: str | datetime | np.datetime64,
+        sites: dict[int, tuple[int, ...] | None],
+        max_gets: int = YEAR_PREVIEW_MAX_GETS,
+        max_decoded_bytes: int = YEAR_PREVIEW_MAX_DECODED_BYTES,
+        cancelled: Callable[[], bool] = lambda: False,
+    ) -> tuple[PreviewParts, str, tuple[tuple[pd.Timestamp, pd.Timestamp], ...], OverviewPreview | None]:
+        """Read the initial Full Range view and keep the plan when more blocks remain."""
+        if not sites or cancelled():
+            return {}, "", (), None
+        plan = self._plan_timeseries_chunks(
+            view_name, group_path, variable, start, end, sites, max_gets, max_decoded_bytes
+        )
+        if isinstance(plan, str):
+            return {}, plan, (), None
+        runs, sampled = _preview_time_slices(plan.first, plan.last, plan.time_chunk, plan.blocks_per_batch)
+        if not runs:
+            return {}, "Selection exceeds read budget", (), None
+
+        count("timeseries.preview.estimated_gets", plan.gets_per_block * sum(
+            (run.stop - 1) // plan.time_chunk - run.start // plan.time_chunk + 1 for run in runs
+        ))
+        parts: PreviewParts = {entity: [] for entity in sites}
+        for run in runs:
+            for entity, part in plan.read(run, cancelled).items():
+                parts[entity].append(part)
+            if cancelled():
+                return {}, "", (), None
+        if not sampled:
+            return parts, "", (), None
+        coverage = tuple(
+            _utc_bounds(plan.time_index[run.start], plan.time_index[run.stop - 1]) for run in runs
+        )
+        return parts, "Sampled preview", coverage, (plan, runs, parts)
+
+    def iter_timeseries_overview(
+        self,
+        preview: OverviewPreview,
+        *,
+        cancelled: Callable[[], bool],
+        covered: tuple[slice, ...] = (),
+    ) -> Iterator[OverviewBlock]:
+        """Reuse the initial read plan and yield one unread time block at a time."""
+        plan, runs, parts = preview
+
+        def loaded(run: slice) -> bool:
+            return any(saved.start <= run.start and run.stop <= saved.stop for saved in covered)
+
+        for number, run in enumerate(runs):
+            if cancelled():
+                return
+            if not loaded(run):
+                yield OverviewBlock(run, {entity: arrays[number] for entity, arrays in parts.items()}, from_preview=True)
+
+        missing = []
+        next_index = plan.first
+        for run in [*runs, slice(plan.last, plan.last)]:
+            while next_index < run.start:
+                block_end = min(run.start, (next_index // plan.time_chunk + 1) * plan.time_chunk)
+                block = slice(next_index, block_end)
+                if not loaded(block):
+                    missing.append(block)
+                next_index = block_end
+            next_index = run.stop
+
+        if not missing:
+            # A resumed worker may already have the last block, even if its delivery was cancelled.
+            yield OverviewBlock(slice(plan.first, plan.last), {}, complete=True)
+        for number, block in enumerate(missing, start=1):
+            if cancelled():
+                return
+            batch = plan.read(block, cancelled)
+            if cancelled():
+                return
+            yield OverviewBlock(block, batch, complete=number == len(missing))
+
+    def get_timeseries_window_data(
+        self,
+        view_name: str,
+        group_path: str,
+        *,
+        variable: str,
+        entity_index: int,
+        start: str | datetime | np.datetime64,
+        end: str | datetime | np.datetime64,
+        depth_indices: Sequence[int] | None = None,
+    ) -> xr.DataArray:
+        """Read one entity over the closed interval ``[start, end]``.
+
+        Bounds are UTC, including naive inputs. All samples at either endpoint
+        are included, including duplicate timestamps. The stored time index
+        must be decoded, ascending, and free of NaT.
+
+        Return an eager DataArray in the variable's original dimension order
+        with the entity dimension selected as a scalar. Depth indices are
+        zero-based and returned in the requested order. Use None for all depths
+        or for a variable without a depth dimension. Empty intervals retain
+        their time dimension and dtype. Missing measurements are preserved.
+        """
+        cache = self._timeseries_window_cache
+        group_path = group_path.strip("/")
+        group_key = (view_name, group_path)
+        start, end = _utc_bounds(start, end)
+
+        entity_index = index(entity_index)
+        depths = None if depth_indices is None else tuple(map(index, depth_indices))
+        key = (*group_key, variable, entity_index, depths, start, end)
+        with stage("timeseries_window.cache"):
+            with cache.lock:
+                result = cache.windows.get(key)
+                if result is not None:
+                    cache.windows.move_to_end(key)
+            if result is not None:
+                count("timeseries_window.cache_hit")
+                return _copy_timeseries_window(result)
+
+        ds, fields, time_index = self._timeseries_group(cache, view_name, group_path)
+
+        with stage("timeseries_window.select"):
+            array = ds[variable]
+            if fields.time not in array.dims or fields.entity not in array.dims:
+                raise ValueError(
+                    f"{variable!r} must have the mapped time and entity dimensions"
+                )
+            if not 0 <= entity_index < array.sizes[fields.entity]:
+                raise IndexError(
+                    f"Invalid entity index {entity_index} for {variable!r}"
+                )
+            if time_index.tz is not None:
+                start, end = (bound.tz_localize("UTC") for bound in (start, end))
+            # Compare timestamps without casting bounds to the index's unit.
+            selectors: dict[str, slice | int | list[int]] = {
+                fields.time: slice(
+                    bisect_left(time_index, start),
+                    bisect_right(time_index, end),
+                ),
+                fields.entity: entity_index,
             }
+            if depths is not None:
+                depth_dim = fields.vertical
+                if depth_dim is None or depth_dim not in array.dims:
+                    raise ValueError(f"{variable!r} has no mapped depth dimension")
+                if any(
+                    depth < 0 or depth >= array.sizes[depth_dim] for depth in depths
+                ):
+                    raise IndexError(f"Invalid depth indices {depths} for {variable!r}")
+                selectors[depth_dim] = list(depths)
+            selected = array.isel(selectors)
 
-        node = self._get_group(view_name, group_path)
-        ds = node.dataset
-        if variable not in ds:
-            return {"status": "error", "reason": f"Variable '{variable}' not found"}
+        with stage("timeseries_window.read"):
+            result = selected.load()
+        with cache.lock:
+            cache.windows[key] = result
+            cache.windows.move_to_end(key)
+            if len(cache.windows) > cache.MAX_WINDOWS:
+                cache.windows.popitem(last=False)
+        return _copy_timeseries_window(result)
 
-        lat_var = ds.get(lat_field)
-        lon_var = ds.get(lon_field)
-        if lat_var is None or lon_var is None:
-            return {"status": "error", "reason": f"{lat_field}/{lon_field} not found"}
 
-        with stage("ts.coords"):
-            if time_field and time_field in lat_var.dims:
-                lat_var = lat_var.isel({time_field: 0})
-            if time_field and time_field in lon_var.dims:
-                lon_var = lon_var.isel({time_field: 0})
-            if depth_field and depth_field in lat_var.dims:
-                lat_var = lat_var.isel({depth_field: 0})
-            if depth_field and depth_field in lon_var.dims:
-                lon_var = lon_var.isel({depth_field: 0})
+def _utc_bounds(start, end) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """Normalize and validate window bounds, interpreting naive inputs as UTC."""
+    start, end = (pd.Timestamp(bound) for bound in (start, end))
+    if pd.isna(start) or pd.isna(end):
+        raise ValueError("Window bounds cannot be NaT")
+    start, end = (
+        bound.tz_convert("UTC").tz_localize(None) if bound.tzinfo else bound
+        for bound in (start, end)
+    )
+    if start > end:
+        raise ValueError("Window start must be at or before end")
+    return start, end
 
-            lats = np.array(lat_var.values, dtype=float).ravel()
-            lons = np.array(lon_var.values, dtype=float).ravel()
-            available_min = 0
-            available_max = max(len(lats) - 1, 0)
-            print(f"[fetch_ts][backend] Available entity index range: {available_min}..{available_max}")
-            idx: int
-            if entity_index is not None:
-                idx = int(entity_index)
-                print(f"[fetch_ts][backend] Using provided entity_index={idx}")
-            else:
-                dist = (lats - lat) ** 2 + (lons - lon) ** 2
-                idx = int(np.nanargmin(dist))
-                print(f"[fetch_ts][backend] Resolved nearest entity_index={idx}")
 
-            if idx < available_min or idx > available_max:
-                return {
-                    "status": "error",
-                    "reason": f"entity_index {idx} is out of range for available entities {available_min}..{available_max}",
-                }
-
-        with stage("ts.read"):
-            entity_names = None
-            if entity_field and entity_field in ds:
-                entity_arr = ds[entity_field]
-                entity_names = np.array(entity_arr.values, dtype=str).ravel()
-
-            data_var = ds[variable]
-            if entity_field and entity_field in data_var.dims:
-                data_var = data_var.isel({entity_field: idx})
-
-            times = ds[time_field]
-            time_values = pd.to_datetime(times.values).astype(str).tolist()
-
-            values = np.array(data_var.values, dtype=float)
-            if values.ndim == 1:
-                series = [_to_json_floats(values)]
-            else:
-                series = [_to_json_floats(values[:, i]) for i in range(values.shape[1])]
-
-            if depth_field and depth_field in ds:
-                depths = ds[depth_field]
-                depth_values = np.array(depths.values, dtype=float).tolist()
-            else:
-                depth_values = [np.nan] * max(len(series), 1)
-
-        with stage("ts.convert"):
-            result = {
-                "status": "success",
-                "times": time_values,
-                "depths": _to_json_floats(depth_values),
-                "series": series,
-                "variable": variable,
-                "borehole_index": idx,
-                "borehole_name": entity_names[idx] if entity_names is not None else None,
-            }
-        
-        # Cache the result in the dictionary captured at request start.
-        cache[cache_key] = result
-        return result
+def _preview_time_slices(
+    first: int, last: int, chunk: int, budget: int
+) -> tuple[list[slice], bool]:
+    """Choose evenly spaced storage blocks and merge neighboring selections."""
+    first_block = first // chunk
+    last_block = (last - 1) // chunk
+    blocks = last_block - first_block + 1
+    if blocks <= budget:
+        return [slice(first, last)], False
+    if budget <= 0:
+        return [], True
+    # Keep both ends of a sparse preview whenever the storage budget allows it.
+    initial = min(budget, max(2, (blocks * YEAR_PREVIEW_PERCENT + 99) // 100))
+    if initial == 1:
+        chosen = [last_block]
+    else:
+        chosen = [first_block + i * (blocks - 1) // (initial - 1) for i in range(initial)]
+    runs: list[slice] = []
+    for block in chosen:
+        start = max(first, block * chunk)
+        stop = min(last, (block + 1) * chunk)
+        if runs and runs[-1].stop == start:
+            runs[-1] = slice(runs[-1].start, stop)
+        else:
+            runs.append(slice(start, stop))
+    return runs, True
 
 
 def _to_json_floats(values: Any) -> list:
