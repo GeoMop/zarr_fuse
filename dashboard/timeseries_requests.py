@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from holoviews import streams
 
-from dashboard.data import PreviewParts
+from dashboard.data import OverviewPreview
 from dashboard.perf_summary import count, measure_operation
 from dashboard.profiling import operation
 from dashboard.timeseries_sampling import Bounds, Trace, extrema_indices, join_timeseries_runs, merge_coverage
@@ -119,7 +119,7 @@ class TimeseriesWindow:
         self._closed = False
         self._wanted: _Request | None = None
         self._loaded: tuple[_Request, WindowResult] | None = None
-        self._preview_parts: PreviewParts | None = None
+        self._preview: OverviewPreview | None = None
         self._overview_runs: dict[int, _OverviewRun] = {}
         self._overview_failed: _Request | None = None
         self._error = ""
@@ -139,11 +139,14 @@ class TimeseriesWindow:
             self.data.display_variable,
         )
 
+    def _matches(self, saved: _Request, wanted: _Request) -> bool:
+        return saved == wanted if self.pane == "left" else saved.covers(wanted)
+
     def _covered(self, request: _Request) -> WindowResult | None:
         if self._loaded is None:
             return None
         saved, result = self._loaded
-        if saved == request or (self.pane != "left" and saved.covers(request)):
+        if self._matches(saved, request):
             return result
         return None
 
@@ -170,15 +173,13 @@ class TimeseriesWindow:
             active_covers = False
             if self._active is not None:
                 active, stop, _ = self._active
-                active_covers = not stop.is_set() and (
-                    active == request if self.pane == "left" else active.covers(request)
-                )
+                active_covers = not stop.is_set() and self._matches(active, request)
                 if not active_covers:
                     stop.set()
             if covered is not None:
                 with measure_operation(f"{self._operation_name}.covered"):
                     count(f"{self._operation_name}.coverage_hit")
-                if self.doc is not None and self._can_complete(request, covered):
+                if self.doc is not None and self._can_complete(request):
                     self._queue_overview(time_dim, depth_dim)
             elif not active_covers and self.doc is not None:
                 self._timeout = self.doc.add_timeout_callback(
@@ -225,7 +226,7 @@ class TimeseriesWindow:
             task.cancel()
             self._active = None
         self._loaded = None
-        self._preview_parts = None
+        self._preview = None
         self._overview_runs = {}
         self.doc = None
 
@@ -250,19 +251,16 @@ class TimeseriesWindow:
         stop = Event()
         if covered is None:
             task = asyncio.create_task(self._load(request, time_dim, depth_dim, stop))
-        elif self._can_complete(request, covered) and self._preview_parts is not None:
+        elif self._can_complete(request) and self._preview is not None:
             task = asyncio.create_task(
-                self._load_overview(request, time_dim, depth_dim, self._preview_parts, stop)
+                self._load_overview(request, time_dim, depth_dim, self._preview, stop)
             )
         else:
             return
         self._active = (request, stop, task)
 
-    def _can_complete(self, request: _Request, result: WindowResult) -> bool:
-        return (
-            self.pane == "left" and result[1] == "Sampled preview"
-            and self._preview_parts is not None and self._overview_failed != request
-        )
+    def _can_complete(self, request: _Request) -> bool:
+        return self._preview is not None and self._overview_failed != request
 
     def _queue_overview(self, time_dim: str, depth_dim: str | None) -> None:
         self._timeout = self.doc.add_timeout_callback(
@@ -271,7 +269,7 @@ class TimeseriesWindow:
 
     def _read(
         self, request: _Request, time_dim: str, depth_dim: str | None, stop: Event
-    ) -> tuple[WindowResult, PreviewParts | None]:
+    ) -> tuple[WindowResult, OverviewPreview | None]:
         """Materialize selected sites and keep raw preview blocks for the overview."""
         view, group, variable = self.context
         start, end = request.bounds
@@ -282,7 +280,7 @@ class TimeseriesWindow:
         year = self.pane == "left"
         with measure_operation(f"{self._operation_name}.read"):
             if year:
-                parts_by_site, status, coverage = self.client.get_timeseries_preview(
+                parts_by_site, status, coverage, preview = self.client.get_timeseries_preview(
                     view,
                     group,
                     variable=variable,
@@ -291,8 +289,6 @@ class TimeseriesWindow:
                     sites={site.entity: None if site.single_trace else site.depths for site in request.sites},
                     cancelled=stop.is_set,
                 )
-                if coverage:
-                    preview = parts_by_site
             for site in request.sites:
                 if stop.is_set():
                     break
@@ -319,16 +315,13 @@ class TimeseriesWindow:
 
     def _read_overview(
         self, request: _Request, time_dim: str, depth_dim: str | None,
-        preview: PreviewParts, runs: dict[int, _OverviewRun], stop: Event,
+        preview: OverviewPreview, runs: dict[int, _OverviewRun], stop: Event,
     ) -> Iterator[WindowResult]:
         """Reduce each newly read block and yield a frame with current coverage."""
-        view, group, variable = self.context
         start, end = request.bounds
         edges = np.linspace(start.value, end.value, YEAR_OVERVIEW_BINS + 1)[1:-1]
         for block in self.client.iter_timeseries_overview(
-            view, group, variable=variable, start=start, end=end,
-            sites={site.entity: None if site.single_trace else site.depths for site in request.sites},
-            preview=preview, cancelled=stop.is_set,
+            preview, cancelled=stop.is_set,
             covered=tuple(run.positions for run in runs.values()),
         ):
             if stop.is_set():
@@ -361,7 +354,7 @@ class TimeseriesWindow:
             yield result, "Sampled preview", coverage
 
     async def _load_overview(
-        self, request: _Request, time_dim: str, depth_dim: str | None, preview: PreviewParts, stop: Event,
+        self, request: _Request, time_dim: str, depth_dim: str | None, preview: OverviewPreview, stop: Event,
     ) -> None:
         updates = self._read_overview(request, time_dim, depth_dim, preview, self._overview_runs, stop)
         completed = False
@@ -408,7 +401,7 @@ class TimeseriesWindow:
                     return
                 self._loaded = request, result
                 if completed:
-                    self._preview_parts = None
+                    self._preview = None
                     self._overview_runs = {}
                 self.changed.event(revision=self.changed.revision + 1)
             finally:
@@ -422,20 +415,15 @@ class TimeseriesWindow:
         self, request: _Request, time_dim: str, depth_dim: str | None, stop: Event
     ) -> None:
         op = operation(self._operation_name, sites=len(request.sites))
-        status = ""
-        coverage = ()
-        preview = None
         with op.activate():
             try:
-                (traces, status, coverage), preview = await asyncio.to_thread(
-                    self._read, request, time_dim, depth_dim, stop
-                )
+                result, preview = await asyncio.to_thread(self._read, request, time_dim, depth_dim, stop)
             except asyncio.CancelledError:
                 op.finish(status="cancelled")
                 return
             except Exception:
                 logger.exception("Time-series window read failed")
-                traces = None
+                result, preview = None, None
         if not self._is_current():
             op.finish(status="cancelled")
             return
@@ -448,30 +436,26 @@ class TimeseriesWindow:
                 return
             wanted = self._wanted
             if (
-                wanted is not None
-                and not stop.is_set()
-                and request.covers(wanted)
-                and ((traces is not None and not status) or request == wanted)
+                wanted is None or stop.is_set() or not self._matches(request, wanted)
+                or (request != wanted and (result is None or result[1]))
             ):
-                self._error = "Window load failed" if traces is None else ""
-                if traces is not None:
-                    self._loaded = request, (traces, status, coverage)
-                    self._preview_parts = preview
-                    self._overview_runs = {}
-                with measure_operation(f"{self._operation_name}.update"):
-                    if traces is not None:
-                        count(
-                            "timeseries.loaded_samples",
-                            sum(len(times) for times, _ in traces.values()),
-                        )
-                    self.changed.event(revision=self.changed.revision + 1)
-                if preview is not None and self._wanted == request and self._timeout is None:
-                    self._queue_overview(time_dim, depth_dim)
-                op.finish(status="error" if self._error else "ok")
-            else:
                 op.finish(status="cancelled")
                 if self._timeout is None:
                     self._start(time_dim, depth_dim)
+                return
+
+            self._error = "Window load failed" if result is None else ""
+            if result is not None:
+                self._loaded = request, result
+                self._preview = preview
+                self._overview_runs = {}
+            with measure_operation(f"{self._operation_name}.update"):
+                if result is not None:
+                    count("timeseries.loaded_samples", sum(len(times) for times, _ in result[0].values()))
+                self.changed.event(revision=self.changed.revision + 1)
+            if preview is not None and self._wanted == request and self._timeout is None:
+                self._queue_overview(time_dim, depth_dim)
+            op.finish(status="error" if self._error else "ok")
 
         self._delivery = (self.doc.add_next_tick_callback(op.wrap(apply)), op)
 

@@ -13,7 +13,7 @@ from holoviews import streams
 from dashboard.config import _resolve_fields_for_group_raw
 from dashboard.perf_summary import Timer, count, measure_operation, stage
 from dashboard.profiling import operation, time_stage
-from dashboard.timeseries_sampling import extrema_indices
+from dashboard.timeseries_sampling import Bounds, extrema_indices
 from dashboard.timeseries_requests import (
     SiteWindow,
     TimeseriesWindow,
@@ -87,50 +87,21 @@ def fetch_registered_site_payload(
     }
 
 
-def _resolve_marker_window(x_range, xlim, times):
-    """Resolve the (start, end) marker window for a timeseries view.
-
-    The marker window is the *intersection* of the view-specific ``xlim``
-    with the live ``x_range`` (the visible window reported by the ``RangeX``
-    stream after pan/zoom), clamped to the data bounds.
-
-    Intersecting instead of preferring the live range keeps the markers inside
-    the window the plot shows: on the initial render the plot range is
-    auto-computed from the whole series, and following it would spread the
-    markers over the entire data range, leaving them outside the narrower
-    month/day windows and therefore invisible.
-
-    When the live range does not overlap ``xlim`` at all (the user panned
-    outside the window) the live range is used as-is, so the markers stay
-    visible where the user is looking.  Returns ``None`` when no usable
-    window can be derived.
-    """
-    if times is None or len(times) == 0:
+def _visible_time_range(x_range, bounds: Bounds) -> Bounds | None:
+    """Parse the Bokeh range and clamp it to the available timestamps."""
+    if x_range is None or len(x_range) != 2:
         return None
-    live = None
-    if x_range is not None and len(x_range) == 2:
-        try:
-            if not pd.isna(x_range[0]) and not pd.isna(x_range[1]):
-                live = (pd.Timestamp(x_range[0]), pd.Timestamp(x_range[1]))
-        except (TypeError, ValueError):
-            live = None
-    if live is None:
-        if xlim is None:
+    try:
+        start, end = (
+            pd.Timestamp(value, unit="ms") if isinstance(value, (int, float, np.number)) else pd.Timestamp(value)
+            for value in x_range
+        )
+        if pd.isna(start) or pd.isna(end):
             return None
-        start, end = xlim[0], xlim[1]
-    else:
-        start, end = live
-        if xlim is not None:
-            overlap_start = max(start, xlim[0])
-            overlap_end = min(end, xlim[1])
-            if overlap_end > overlap_start:
-                start, end = overlap_start, overlap_end
-    min_t, max_t = times.min(), times.max()
-    start = max(start, min_t)
-    end = min(end, max_t)
-    if not end > start:
+        start, end = max(start, bounds[0]), min(end, bounds[1])
+    except (TypeError, ValueError, OverflowError):
         return None
-    return (start, end)
+    return (start, end) if start < end else None
 
 
 def _resolve_tap_targets(x, y, clusters, all_meta, nearest_idx, min_dist, threshold_deg):
@@ -371,18 +342,7 @@ def build_timeseries_views(
         full = (times.min(), times.max())
         span = mid_span if view == "mid" else right_span
         home = full if view == "left" else clamp_range(center, span, times)
-        reported = None
-        if x_range is not None:
-            try:
-                endpoints = [
-                    pd.Timestamp(value, unit="ms")
-                    if isinstance(value, (int, float, np.number))
-                    else pd.Timestamp(value)
-                    for value in x_range
-                ]
-                reported = _resolve_marker_window(endpoints, None, times)
-            except (TypeError, ValueError, OverflowError):
-                pass  # Bokeh may report incomplete bounds during initialization.
+        reported = _visible_time_range(x_range, full)
         anchor = (center, home)
         previous_anchor, previous_report, visible = ranges.get(view, (None, None, home))
         if anchor != previous_anchor:

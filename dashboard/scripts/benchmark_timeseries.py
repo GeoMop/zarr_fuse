@@ -186,10 +186,9 @@ def _compare_readers(
         "entity_index": args.entity_index,
     }
     print("window/cache        samples  GETs     bytes  request (ms)")
-    for window in ("history", "preview", "year-zoom", "month", "day"):
+    for window in ("history", "preview", "month", "day"):
         results = {label: [] for label in ("cold", "repeat")}
-        bounds_name = {"preview": "history", "year-zoom": "day"}.get(window, window)
-        start, end = _window_bounds(time_index, bounds_name)
+        start, end = _window_bounds(time_index, "history" if window == "preview" else window)
         results["metadata-warm"] = []
         for _ in range(args.repeats):
             with open_store() as store:
@@ -205,8 +204,8 @@ def _compare_readers(
                                 if cache == "metadata-warm"
                                 else end
                             )
-                            if window in ("preview", "year-zoom"):
-                                result, _, _ = client.get_timeseries_preview(
+                            if window == "preview":
+                                result, _, _, _ = client.get_timeseries_preview(
                                     "benchmark", args.group, variable=args.variable,
                                     start=start, end=request_end, sites={args.entity_index: None},
                                     max_gets=args.preview_max_gets,

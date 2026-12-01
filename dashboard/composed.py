@@ -477,19 +477,12 @@ def build_dashboard():
 
         async def _load() -> tuple[list[tuple[int, dict | None]], dict]:
             client = LocalClient(views_path)
-            metadata_task = asyncio.create_task(asyncio.to_thread(_fetch_metadata))
-            try:
+            async with asyncio.TaskGroup() as tasks:
+                metadata_task = tasks.create_task(asyncio.to_thread(_fetch_metadata))
                 results = []
                 for idx in entity_indices:
                     results.append(await asyncio.to_thread(_fetch_site, client, idx))
-                return results, await metadata_task
-            except asyncio.CancelledError:
-                metadata_task.cancel()
-                try:
-                    await metadata_task
-                except asyncio.CancelledError:
-                    pass
-                raise
+            return results, metadata_task.result()
 
         def _load_sync() -> tuple[list[tuple[int, dict | None]], dict]:
             client = LocalClient(views_path)

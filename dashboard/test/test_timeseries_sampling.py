@@ -50,7 +50,6 @@ def test_join_loaded_runs_keeps_duplicates_and_real_missing_values():
 def test_static_site_metadata_does_not_register_a_time_series(setup_right, monkeypatch):
     ds, data, _, _ = setup_right
     ds = ds.assign(project_id=("entity", ["A", "B"]))
-    monkeypatch.delenv("ZF_TIMESERIES_OVERVIEW_DIR", raising=False)
     monkeypatch.setattr(
         data.client, "_get_group", lambda *_: SimpleNamespace(dataset=ds)
     )

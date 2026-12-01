@@ -94,6 +94,9 @@ class _TimeseriesChunkPlan:
         return parts
 
 
+OverviewPreview = tuple[_TimeseriesChunkPlan, list[slice], PreviewParts]
+
+
 class _TimeseriesWindowCache:
     """Group metadata and recent materialized windows for one cache generation."""
 
@@ -692,18 +695,18 @@ class LocalClient:
         max_gets: int = YEAR_PREVIEW_MAX_GETS,
         max_decoded_bytes: int = YEAR_PREVIEW_MAX_DECODED_BYTES,
         cancelled: Callable[[], bool] = lambda: False,
-    ) -> tuple[PreviewParts, str, tuple[tuple[pd.Timestamp, pd.Timestamp], ...]]:
-        """Read a year viewport and return site runs, status, and sampled UTC intervals."""
+    ) -> tuple[PreviewParts, str, tuple[tuple[pd.Timestamp, pd.Timestamp], ...], OverviewPreview | None]:
+        """Read the initial Full Range view and keep the plan when more blocks remain."""
         if not sites or cancelled():
-            return {}, "", ()
+            return {}, "", (), None
         plan = self._plan_timeseries_chunks(
             view_name, group_path, variable, start, end, sites, max_gets, max_decoded_bytes
         )
         if isinstance(plan, str):
-            return {}, plan, ()
+            return {}, plan, (), None
         runs, sampled = _preview_time_slices(plan.first, plan.last, plan.time_chunk, plan.blocks_per_batch)
         if not runs:
-            return {}, "Selection exceeds read budget", ()
+            return {}, "Selection exceeds read budget", (), None
 
         count("timeseries.preview.estimated_gets", plan.gets_per_block * sum(
             (run.stop - 1) // plan.time_chunk - run.start // plan.time_chunk + 1 for run in runs
@@ -713,40 +716,23 @@ class LocalClient:
             for entity, part in plan.read(run, cancelled).items():
                 parts[entity].append(part)
             if cancelled():
-                return {}, "", ()
+                return {}, "", (), None
         if not sampled:
-            return parts, "", ()
+            return parts, "", (), None
         coverage = tuple(
             _utc_bounds(plan.time_index[run.start], plan.time_index[run.stop - 1]) for run in runs
         )
-        return parts, "Sampled preview", coverage
+        return parts, "Sampled preview", coverage, (plan, runs, parts)
 
     def iter_timeseries_overview(
         self,
-        view_name: str,
-        group_path: str,
+        preview: OverviewPreview,
         *,
-        variable: str,
-        start: pd.Timestamp,
-        end: pd.Timestamp,
-        sites: dict[int, tuple[int, ...] | None],
-        preview: PreviewParts,
         cancelled: Callable[[], bool],
         covered: tuple[slice, ...] = (),
     ) -> Iterator[OverviewBlock]:
-        """Reuse preview runs, then yield one unread time block at a time."""
-        if cancelled():
-            return
-        plan = self._plan_timeseries_chunks(
-            view_name, group_path, variable, start, end, sites,
-            YEAR_PREVIEW_MAX_GETS, YEAR_PREVIEW_MAX_DECODED_BYTES,
-        )
-        if isinstance(plan, str) or not plan.blocks_per_batch:
-            return
-        runs, sampled = _preview_time_slices(plan.first, plan.last, plan.time_chunk, plan.blocks_per_batch)
-        # Match the raw preview from this request by position, including duplicate timestamps.
-        if not sampled or any(len(preview[entity]) != len(runs) for entity in sites):
-            return
+        """Reuse the initial read plan and yield one unread time block at a time."""
+        plan, runs, parts = preview
 
         def loaded(run: slice) -> bool:
             return any(saved.start <= run.start and run.stop <= saved.stop for saved in covered)
@@ -755,7 +741,7 @@ class LocalClient:
             if cancelled():
                 return
             if not loaded(run):
-                yield OverviewBlock(run, {entity: preview[entity][number] for entity in sites}, from_preview=True)
+                yield OverviewBlock(run, {entity: arrays[number] for entity, arrays in parts.items()}, from_preview=True)
 
         missing = []
         next_index = plan.first

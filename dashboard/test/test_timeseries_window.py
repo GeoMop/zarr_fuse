@@ -96,7 +96,7 @@ def test_year_preview_scales_first_frame_to_visible_time_blocks(blocks, budget, 
 
 def test_year_preview_counts_storage_chunks_and_preserves_selected_values(source):
     client, ds, store, _ = source
-    result, status, coverage = client.get_timeseries_preview(
+    result, status, coverage, _ = client.get_timeseries_preview(
         "test", "/sensors", variable="reordered", start=ds.time.values[0],
         end=ds.time.values[-1], sites={1: (2, 0)}, max_gets=4,
     )
@@ -118,7 +118,7 @@ def test_year_preview_counts_storage_chunks_and_preserves_selected_values(source
 
 def test_year_preview_refines_across_duplicate_boundary(source):
     client, ds, store, _ = source
-    result, status, coverage = client.get_timeseries_preview(
+    result, status, coverage, _ = client.get_timeseries_preview(
         "test", "/sensors", variable="air", start=ds.time.values[2],
         end=ds.time.values[3], sites={0: None, 1: None}, max_gets=4,
     )
@@ -132,7 +132,7 @@ def test_year_preview_refines_across_duplicate_boundary(source):
 
 def test_year_preview_honors_memory_budget_without_reading(source):
     client, ds, store, _ = source
-    result, status, coverage = client.get_timeseries_preview(
+    result, status, coverage, _ = client.get_timeseries_preview(
         "test", "/sensors", variable="temp", start=ds.time.values[0],
         end=ds.time.values[-1], sites={0: (0,)}, max_decoded_bytes=1,
     )
@@ -145,7 +145,7 @@ def test_year_preview_honors_memory_budget_without_reading(source):
 
 def test_year_preview_rejects_unknown_storage_cost_without_a_raw_scan(source):
     client, ds, store, _ = source
-    result, status, coverage = client.get_timeseries_preview(
+    result, status, coverage, _ = client.get_timeseries_preview(
         "test", "/sensors", variable="sharded", start=ds.time.values[0],
         end=ds.time.values[-1], sites={0: None},
     )
@@ -157,7 +157,7 @@ def test_year_preview_rejects_unknown_storage_cost_without_a_raw_scan(source):
 
 def test_year_preview_reports_coverage_when_budget_loads_only_last_block(source):
     client, ds, store, _ = source
-    _, status, coverage = client.get_timeseries_preview(
+    _, status, coverage, _ = client.get_timeseries_preview(
         "test", "/sensors", variable="air", start=ds.time.values[0],
         end=ds.time.values[-1], sites={0: None}, max_gets=1,
     )

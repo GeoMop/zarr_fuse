@@ -579,15 +579,22 @@ def test_left_zoom_uses_only_the_running_background_scan(setup_right, monkeypatc
     ds, data, state, store = setup_right
     ready, release = Event(), Event()
     complete = data.client.iter_timeseries_overview
-    scan_starts = []
+    plan_chunks = data.client._plan_timeseries_chunks
+    plans = []
 
-    def blocked(*args, cancelled, **kwargs):
-        scan_starts.append(kwargs["start"])
+    def track_plan(*args, **kwargs):
+        plan = plan_chunks(*args, **kwargs)
+        plans.append(plan)
+        return plan
+
+    def blocked(preview, *, cancelled, **kwargs):
+        assert preview[0] is plans[0]
         ready.set()
         assert release.wait(5)
         assert not cancelled()
-        yield from complete(*args, cancelled=cancelled, **kwargs)
+        yield from complete(preview, cancelled=cancelled, **kwargs)
 
+    monkeypatch.setattr(data.client, "_plan_timeseries_chunks", track_plan)
     monkeypatch.setattr(data.client, "iter_timeseries_overview", blocked)
 
     async def run():
@@ -605,7 +612,7 @@ def test_left_zoom_uses_only_the_running_background_scan(setup_right, monkeypatc
             release.set()
             await _until(lambda: plot.state.title.text == "temp over Time (1 site)")
             assert ds.time.values[20] in _curves(left)[0].dimension_values(0)
-            assert scan_starts == [ds.indexes["time"][0]]
+            assert len(plans) == 1
             assert store.chunk_reads("temp")[0] == 132
         finally:
             release.set()
