@@ -53,9 +53,9 @@ DASHBOARD_PROFILE=1             # enables structured timing output via
                                 # logging.getLogger("dashboard.performance")
 ```
 
-### Year-scale time series
+### Full-range time series
 
-The year pane reads the same Zarr source as the month and day panes. It uses the selected boreholes,
+The Full Range pane reads the same Zarr source as the month and day panes. It uses the selected boreholes,
 depths and full time range to estimate the number and decoded size of measurement chunks.
 The initial read has a budget of 24 measurement chunks and 16 MiB of decoded measurement data.
 
@@ -63,11 +63,11 @@ When the estimate fits that budget, the pane reads all selected measurements in 
 Longer histories start with a **Sampled preview** of roughly 20% of their time blocks,
 subject to the read budget. The preview spreads those blocks across the interval. The backend
 reads the remaining time blocks one by one and updates both the chart and its **Loaded periods**
-strip after each block. When all the blocks have been read, the pane shows a **Full-range overview**.
+strip after each block. When all the blocks have been read, the preview label and strip disappear.
 The overview keeps the first, last, lowest, and highest readings in each time bin and preserves
 breaks for missing values.
 
-Zooming and panning the year pane redraw the available overview points while the background scan
+Zooming and panning the Full Range pane redraw the available overview points while the background scan
 continues. Use the day pane for exact measurements. At dense scales the plot can reduce the points
 sent to the browser.
 

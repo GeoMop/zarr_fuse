@@ -544,7 +544,7 @@ def test_left_completes_preview_in_background_and_caches_reset(setup_right, monk
             assert ((ticks >= ds.time.values[16]) & (ticks <= ds.time.values[31])).any()
             assert store.chunk_reads("temp")[0] == 26
             finish.set()
-            await _until(lambda: "Full-range overview" in plot.state.title.text)
+            await _until(lambda: plot.state.title.text == "temp over Time (1 site)")
             assert store.chunk_reads("temp")[0] == 132  # One read per selected measurement chunk.
             assert len({key for key, _ in store.reads if key.startswith("temp/c/")}) == 132
             curve = _curves(left)[0]
@@ -559,12 +559,12 @@ def test_left_completes_preview_in_background_and_caches_reset(setup_right, monk
             revision = windows["left"].changed.revision
             _pan(left, *ds.time.values[[16, 30]])
             await asyncio.sleep(0.12)
-            assert "Full-range overview" in plot.state.title.text
+            assert plot.state.title.text == "temp over Time (1 site)"
             assert not strip.visible
             assert windows["left"].changed.revision == revision
             assert store.chunk_reads("temp") == reads
             _pan(left, *ds.time.values[[0, -1]])
-            assert "Full-range overview" in plot.state.title.text
+            assert plot.state.title.text == "temp over Time (1 site)"
             assert store.chunk_reads("temp") == reads
         finally:
             release.set()
@@ -603,7 +603,7 @@ def test_left_zoom_uses_only_the_running_background_scan(setup_right, monkeypatc
             assert len(_curves(left)[0]) == 0
 
             release.set()
-            await _until(lambda: "Full-range overview" in plot.state.title.text)
+            await _until(lambda: plot.state.title.text == "temp over Time (1 site)")
             assert ds.time.values[20] in _curves(left)[0].dimension_values(0)
             assert scan_starts == [ds.indexes["time"][0]]
             assert store.chunk_reads("temp")[0] == 132
@@ -651,10 +651,9 @@ def test_left_background_overview_respects_cancellation_and_read_errors(setup_ri
             else:
                 await _until(lambda: controller._active is None)
                 assert controller.changed.revision == 1
-                assert "Sampled preview" in plot.state.title.text
                 assert plot.state.below[0].visible
                 assert store.chunk_reads("temp")[0] == 24
-            assert "Full-range overview" not in plot.state.title.text
+            assert "Sampled preview" in plot.state.title.text
         finally:
             release.set()
             for controller in windows.values():

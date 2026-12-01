@@ -351,7 +351,7 @@ class TimeseriesWindow:
             if block.complete:
                 if len(ordered) != 1:
                     raise ValueError("The completed year overview must cover one continuous run of time blocks")
-                yield ordered[0].traces, "Full-range overview", ()
+                yield ordered[0].traces, "", ()
                 return
             coverage = merge_coverage(tuple(run.bounds for run in ordered))
             result = {
@@ -371,7 +371,7 @@ class TimeseriesWindow:
                     result = await asyncio.to_thread(next, updates, None)
                     if result is None or stop.is_set() or not self._is_current():
                         break
-                    completed = result[1] == "Full-range overview"
+                    completed = not result[2]
                     await self._publish_overview(request, result, completed, stop)
                     if completed:
                         break

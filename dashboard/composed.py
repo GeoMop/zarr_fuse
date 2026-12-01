@@ -973,7 +973,7 @@ var config = {
                                 componentName: 'view',
                                 componentState: {
                                     model: '{{ embed(roots.bottom_left) }}',
-                                    title: 'Time dependent, Year scale'
+                                    title: 'Time dependent, Full Range'
                                 },
                                 isClosable: false,
                             },
