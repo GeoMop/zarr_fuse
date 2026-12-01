@@ -551,8 +551,9 @@ def build_timeseries_views(
             _center_time = times.min() + 0.95 * (times.max() - times.min())
         viewport, home, full = plot_viewport(view, times, _center_time, x_range)
         sites, requests = selected_sites()
+        # The year scan keeps the same bounds while the visible plot range changes.
         traces, status, coverage = controller.request(
-            viewport,
+            full if view == "left" else viewport,
             requests,
             time_dim,
             fields_config.get("vertical"),

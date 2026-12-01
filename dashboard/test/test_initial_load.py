@@ -13,7 +13,7 @@ import pytest
 from bokeh.document import Document
 from panel.io.state import set_curdoc
 
-from dashboard import composed, profiling
+from dashboard import composed, profiling, timeseries_requests
 from dashboard.data import DashboardData
 from dashboard.plot_selection import SelectionState
 from dashboard.test.test_right_timeseries import _curves
@@ -195,6 +195,7 @@ def test_startup_loads_each_pane_without_a_raw_history_scan(
     startup, setup_right, monkeypatch, delay_preview
 ):
     """The dashboard starts with metadata, three bounded reads."""
+    monkeypatch.setattr(timeseries_requests, "YEAR_OVERVIEW_DELAY_MS", 60_000)
     ds, source, _, store = setup_right
     client = source.client
     store.reads.clear()

@@ -17,7 +17,7 @@ from zarr.storage import LocalStore
 
 from dashboard import timeseries_requests
 from dashboard.multi_time_views import build_timeseries_views
-from dashboard.timeseries_requests import SiteWindow, TimeseriesWindow
+from dashboard.timeseries_requests import TimeseriesWindow
 
 
 class _Document:
@@ -244,10 +244,12 @@ def test_in_flight_result_cannot_publish_after_supersession(
             await _until(finished.is_set)
             if supersede == "pan":
                 await _until(lambda: controller.changed.revision == 1)
-                assert len(calls) == 2
-                assert _curves(view)[0].dimension_values(0)[0] == np.datetime64(
-                    "2024-01-03"
-                )
+                if pane == "left":
+                    assert len(calls) == 1
+                    assert calls[0]["start"] == pd.Timestamp("2024-01-01")
+                else:
+                    assert len(calls) == 2
+                    assert _curves(view)[0].dimension_values(0)[0] == np.datetime64("2024-01-03")
             else:
                 if supersede == "selection":
                     await _until(lambda: controller._active is None)
@@ -507,8 +509,163 @@ def test_left_coverage_strip_handles_long_intervals(setup_right, monkeypatch, co
             controller.close()
 
 
-def test_left_previews_history_then_refines_a_skipped_interval(setup_right):
-    """History opens with bounded reads and zoom fetches original points."""
+def test_left_completes_preview_in_background_and_caches_reset(setup_right, monkeypatch):
+    ds, data, state, store = setup_right
+    ready, release = Event(), Event()
+    before_second_block, finish = Event(), Event()
+    complete = data.client.iter_timeseries_overview
+
+    def blocked(*args, **kwargs):
+        ready.set()
+        assert release.wait(5)
+        for batch in complete(*args, **kwargs):
+            yield batch
+            if not before_second_block.is_set() and store.chunk_reads("temp")[0] > 24:
+                before_second_block.set()
+                assert finish.wait(5)
+
+    monkeypatch.setattr(data.client, "iter_timeseries_overview", blocked)
+
+    async def run():
+        windows = _windows(data, _Document())
+        left, _, _, *_ = build_timeseries_views(data, {}, state, windows=windows)
+        try:
+            plot = hv.renderer("bokeh").get_plot(left)
+            await _until(ready.is_set)
+            assert "Sampled preview" in plot.state.title.text
+            assert store.chunk_reads("temp")[0] == 24
+            release.set()
+            await _until(before_second_block.is_set)
+            assert "Sampled preview" in plot.state.title.text
+            assert ds.time.values[20] in _curves(left)[0].dimension_values(0)
+            strip = next(axis for axis in plot.state.below if axis.name == "year_coverage")
+            assert strip.visible
+            ticks = pd.to_datetime(strip.ticker.ticks, unit="ms")
+            assert ((ticks >= ds.time.values[16]) & (ticks <= ds.time.values[31])).any()
+            assert store.chunk_reads("temp")[0] == 26
+            finish.set()
+            await _until(lambda: "Full-range overview" in plot.state.title.text)
+            assert store.chunk_reads("temp")[0] == 132  # One read per selected measurement chunk.
+            assert len({key for key, _ in store.reads if key.startswith("temp/c/")}) == 132
+            curve = _curves(left)[0]
+            assert curve.dimension_values(0)[0] == ds.time.values[0]
+            assert curve.dimension_values(0)[-1] == ds.time.values[-1]
+            assert ds.time.values[20] in curve.dimension_values(0)
+            assert np.isnan(curve.dimension_values(1)).sum() == 1
+            strip = next(axis for axis in plot.state.below if axis.name == "year_coverage")
+            assert not strip.visible
+
+            reads = store.chunk_reads("temp")
+            revision = windows["left"].changed.revision
+            _pan(left, *ds.time.values[[16, 30]])
+            await asyncio.sleep(0.12)
+            assert "Full-range overview" in plot.state.title.text
+            assert not strip.visible
+            assert windows["left"].changed.revision == revision
+            assert store.chunk_reads("temp") == reads
+            _pan(left, *ds.time.values[[0, -1]])
+            assert "Full-range overview" in plot.state.title.text
+            assert store.chunk_reads("temp") == reads
+        finally:
+            release.set()
+            finish.set()
+            for controller in windows.values():
+                controller.close()
+
+    asyncio.run(run())
+
+
+def test_left_zoom_uses_only_the_running_background_scan(setup_right, monkeypatch):
+    ds, data, state, store = setup_right
+    ready, release = Event(), Event()
+    complete = data.client.iter_timeseries_overview
+    scan_starts = []
+
+    def blocked(*args, cancelled, **kwargs):
+        scan_starts.append(kwargs["start"])
+        ready.set()
+        assert release.wait(5)
+        assert not cancelled()
+        yield from complete(*args, cancelled=cancelled, **kwargs)
+
+    monkeypatch.setattr(data.client, "iter_timeseries_overview", blocked)
+
+    async def run():
+        windows = _windows(data, _Document())
+        left, _, _, *_ = build_timeseries_views(data, {}, state, windows=windows)
+        try:
+            plot = hv.renderer("bokeh").get_plot(left)
+            await _until(ready.is_set)
+            _pan(left, *ds.time.values[[16, 30]])
+            await asyncio.sleep(0.12)
+            assert "Sampled preview" in plot.state.title.text
+            assert store.chunk_reads("temp")[0] == 24
+            assert len(_curves(left)[0]) == 0
+
+            release.set()
+            await _until(lambda: "Full-range overview" in plot.state.title.text)
+            assert ds.time.values[20] in _curves(left)[0].dimension_values(0)
+            assert scan_starts == [ds.indexes["time"][0]]
+            assert store.chunk_reads("temp")[0] == 132
+        finally:
+            release.set()
+            for controller in windows.values():
+                controller.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("interrupt", ["reload", "read error"])
+def test_left_background_overview_respects_cancellation_and_read_errors(setup_right, monkeypatch, interrupt):
+    ds, data, state, store = setup_right
+    ready, release = Event(), Event()
+    complete = data.client.iter_timeseries_overview
+    interrupted = []
+
+    def blocked(*args, cancelled, **kwargs):
+        ready.set()
+        assert release.wait(5)
+        if interrupt == "read error":
+            raise OSError("measurement chunk unavailable")
+        interrupted.append(cancelled())
+        yield from complete(*args, cancelled=cancelled, **kwargs)
+
+    monkeypatch.setattr(data.client, "iter_timeseries_overview", blocked)
+
+    async def run():
+        windows = _windows(data, _Document())
+        left, _, _, *_ = build_timeseries_views(data, {}, state, windows=windows)
+        try:
+            plot = hv.renderer("bokeh").get_plot(left)
+            await _until(ready.is_set)
+            assert "Sampled preview" in plot.state.title.text
+            controller = windows["left"]
+            if interrupt == "reload":
+                controller.close()
+                data.client.clear_cache()
+            release.set()
+            if interrupt == "reload":
+                await _until(lambda: interrupted == [True])
+                assert controller.changed.revision == 1
+                assert store.chunk_reads("temp")[0] == 24
+            else:
+                await _until(lambda: controller._active is None)
+                assert controller.changed.revision == 1
+                assert "Sampled preview" in plot.state.title.text
+                assert plot.state.below[0].visible
+                assert store.chunk_reads("temp")[0] == 24
+            assert "Full-range overview" not in plot.state.title.text
+        finally:
+            release.set()
+            for controller in windows.values():
+                controller.close()
+
+    asyncio.run(run())
+
+
+def test_left_zoom_and_pan_do_not_fetch_skipped_blocks(setup_right, monkeypatch):
+    """The coverage strip and curve reflect only the blocks already loaded."""
+    monkeypatch.setattr(timeseries_requests, "YEAR_OVERVIEW_DELAY_MS", 60_000)
     ds, data, state, store = setup_right
 
     async def run():
@@ -534,79 +691,23 @@ def test_left_previews_history_then_refines_a_skipped_interval(setup_right):
                 for renderer in plot.state.renderers
             )
             _pan(left, start, end)
-            await _until(lambda: windows["left"].changed.revision == 2)
-            assert "Sampled preview" not in plot.state.title.text
+            await asyncio.sleep(0.12)
+            assert len(_curves(left)[0]) == 0
+            assert "Sampled preview" in plot.state.title.text
             assert not strip.visible
-            expected = ds.temp.isel(time=slice(16, 31), entity=0, depth=0)
-            np.testing.assert_array_equal(_curves(left)[0].dimension_values(1), expected.values)
-            assert store.chunk_reads("temp")[0] == 26
-            _pan(left, ds.time.values[18], end)
-            assert store.chunk_reads("temp")[0] == 26
+            assert store.chunk_reads("temp")[0] == 24
 
-            _pan(left, *ds.time.values[[985, 991]])
-            await _until(lambda: windows["left"].changed.revision == 3)
-            assert np.isnan(_curves(left)[0].dimension_values(1)).any()
-            assert not strip.visible
-
-            reads_before_reset = store.chunk_reads("temp")
+            _pan(left, *ds.time.values[[0, 10]])
+            assert strip.visible
+            assert len(_curves(left)[0]) == 11
             _pan(left, *ds.time.values[[0, -1]])
             assert strip.visible
-            curve = _curves(left)[0]
-            combined_times = curve.dimension_values(0)
-            combined_values = curve.dimension_values(1)
-            for first, last in ((16, 30), (985, 991)):
-                window = ds.temp.isel(time=slice(first, last + 1), entity=0, depth=0)
-                visible = (combined_times >= window.time.values[0]) & (combined_times <= window.time.values[-1])
-                np.testing.assert_array_equal(combined_times[visible], window.time.values)
-                np.testing.assert_array_equal(combined_values[visible], window.values)
-                ticks = pd.to_datetime(strip.ticker.ticks, unit="ms")
-                assert ((ticks >= window.time.values[0]) & (ticks <= window.time.values[-1])).any()
-            assert store.chunk_reads("temp") == reads_before_reset
-
-            _pan(left, start, end)
-            assert "Sampled preview" not in plot.state.title.text
-            assert not strip.visible
-            assert store.chunk_reads("temp") == reads_before_reset
+            assert store.chunk_reads("temp")[0] == 24
             state.clear()
             assert not strip.visible
         finally:
             for controller in windows.values():
                 controller.close()
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize(("setting", "limit"), [
-    ("YEAR_HISTORY_MAX_WINDOWS", 1),
-    ("YEAR_HISTORY_MAX_BYTES", 60),
-])
-def test_left_history_eviction_and_reload(setup_right, monkeypatch, setting, limit):
-    ds, data, _, store = setup_right
-    monkeypatch.setattr(timeseries_requests, setting, limit)
-    timestamps = ds.indexes["time"]
-    first = (timestamps[16], timestamps[19])
-    second = (timestamps[96], timestamps[99])
-    sites = (SiteWindow(0, (0,), False),)
-
-    async def run():
-        controller = TimeseriesWindow(_Document(), data, pane="left")
-        try:
-            for revision, bounds in enumerate((first, second, first), start=1):
-                controller.request(bounds, sites, "time", "depth")
-                await _until(lambda: controller.changed.revision == revision)
-            assert store.chunk_reads("temp")[0] == 3
-        finally:
-            controller.close()
-
-        data.client.clear_cache()
-        controller = TimeseriesWindow(_Document(), data, pane="left")
-        try:
-            traces, _, _ = controller.request(first, sites, "time", "depth")
-            assert not traces
-            await _until(lambda: controller.changed.revision == 1)
-            assert store.chunk_reads("temp")[0] == 4
-        finally:
-            controller.close()
 
     asyncio.run(run())
 

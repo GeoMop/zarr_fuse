@@ -21,47 +21,31 @@ def merge_coverage(intervals: tuple[Bounds, ...]) -> tuple[Bounds, ...]:
     return tuple(merged)
 
 
-def merge_timeseries_samples(
-    preview: list[Trace], exact: list[tuple[Bounds, Trace]], coverage: tuple[Bounds, ...]
-) -> Trace:
-    """Replace preview samples in exact windows and break lines between loaded intervals."""
-    times, values = [], []
-    replacements: list[Bounds] = []
-
-    def keep_samples(trace: Trace) -> None:
-        index, samples = trace
-        if index.tz is not None:
-            index = index.tz_convert("UTC").tz_localize(None)
-        keep = np.ones(len(index), dtype=bool)
-        for start, end in replacements:
-            keep[index.searchsorted(start):index.searchsorted(end, side="right")] = False
-        times.append(index[keep])
-        values.append(samples[keep])
-
-    for bounds, trace in reversed(exact):
-        keep_samples(trace)
-        replacements.append(bounds)
-    for trace in preview:
-        keep_samples(trace)
-
+def join_timeseries_runs(runs: list[Trace], coverage: tuple[Bounds, ...]) -> Trace:
+    """Join loaded runs and break the line between disjoint intervals."""
+    times, values = map(list, zip(*runs))
     # Midpoints are outside covered intervals, so no synthetic NaN replaces a real sample.
     gaps = [end + (start - end) / 2 for (_, end), (start, _) in pairwise(coverage)]
     if gaps:
         times.append(pd.DatetimeIndex(gaps))
-        values.append(np.full((len(gaps), *values[0].shape[1:]), np.nan))
+        values.append(np.full(len(gaps), np.nan))
     index = times[0].append(times[1:])
     order = np.argsort(index.asi8, kind="stable")
     return index[order], np.concatenate(values)[order]
 
 
 def extrema_indices(
-    times: pd.DatetimeIndex, values: np.ndarray, bins: int
+    times: pd.DatetimeIndex, values: np.ndarray, bins: int, *, edges: np.ndarray | None = None,
 ) -> np.ndarray:
     """Keep first, last, min and max in each time bin within each finite run."""
-    if len(values) <= bins or len(values) == 0:
+    if not len(values) or (edges is None and len(values) <= bins):
         return np.arange(len(values))
-    ticks = times.asi8
-    bucket = np.searchsorted(np.linspace(ticks[0], ticks[-1], bins + 1)[1:-1], ticks)
+    if edges is None:
+        ticks = times.asi8
+        edges = np.linspace(ticks[0], ticks[-1], bins + 1)[1:-1]
+    else:
+        ticks = times.as_unit("ns").asi8
+    bucket = np.searchsorted(edges, ticks)
     finite = np.isfinite(values)
     split = (finite[1:] != finite[:-1]) | (finite[1:] & (bucket[1:] != bucket[:-1]))
     edges = np.r_[0, np.flatnonzero(split) + 1, len(values)]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Iterator
 from dataclasses import dataclass
 from threading import Event
 
@@ -11,38 +12,35 @@ import numpy as np
 import pandas as pd
 from holoviews import streams
 
+from dashboard.data import PreviewParts
 from dashboard.perf_summary import count, measure_operation
 from dashboard.profiling import operation
-from dashboard.timeseries_sampling import Bounds, Trace, merge_coverage, merge_timeseries_samples
+from dashboard.timeseries_sampling import Bounds, Trace, extrema_indices, join_timeseries_runs, merge_coverage
 
 logger = logging.getLogger(__name__)
 TraceKey = tuple[int, int]
 Traces = dict[TraceKey, Trace]
 WindowResult = tuple[Traces, str, tuple[Bounds, ...]]
 _WindowChanged = streams.Stream.define("TimeseriesWindowChanged", revision=0)
-YEAR_HISTORY_MAX_WINDOWS = 8
-YEAR_HISTORY_MAX_BYTES = 32 * 1024**2
+YEAR_OVERVIEW_BINS = 250
+YEAR_OVERVIEW_DELAY_MS = 150
 
 
-def _plot_samples(parts, time_dim, depth_dim) -> tuple[pd.DatetimeIndex, np.ndarray, tuple[slice, ...]]:
+def _plot_samples(parts, time_dim, depth_dim) -> Trace:
     """Join runs with NaNs so line glyphs stop at skipped storage blocks."""
-    times, values, runs = [], [], []
-    start = 0
+    times, values = [], []
     for part in parts:
         if times:
             times.append(times[-1][-1:])
             values.append(np.full((1, values[-1].shape[1]), np.nan))
         times.append(pd.DatetimeIndex(part.indexes[time_dim]))
-        stop = start + len(times[-1])
-        runs.append(slice(start, stop))
-        start = stop + 1
         if depth_dim in part.dims:
             values.append(part.transpose(time_dim, depth_dim).values)
         else:
             values.append(part.transpose(time_dim).values[:, None])
     if len(times) == 1:
-        return times[0], values[0], tuple(runs)
-    return times[0].append(times[1:]), np.concatenate(values), tuple(runs)
+        return times[0], values[0]
+    return times[0].append(times[1:]), np.concatenate(values)
 
 
 @dataclass(frozen=True)
@@ -70,6 +68,42 @@ class _Request:
         )
 
 
+@dataclass(frozen=True)
+class _OverviewRun:
+    """Reduced samples from adjacent storage blocks that have all been read."""
+
+    positions: slice
+    bounds: Bounds
+    traces: Traces
+
+
+def _add_overview_run(runs: dict[int, _OverviewRun], incoming: _OverviewRun, edges: np.ndarray) -> None:
+    """Merge touching storage runs, keeping only the per-bin representative points."""
+    before = next((run for run in runs.values() if run.positions.stop == incoming.positions.start), None)
+    after = runs.get(incoming.positions.stop)
+    adjacent = [run for run in (before, incoming, after) if run is not None]
+    if len(adjacent) == 1:
+        runs[incoming.positions.start] = incoming
+        return
+
+    traces: Traces = {}
+    for key in incoming.traces:
+        parts = [run.traces[key] for run in adjacent]
+        times = parts[0][0].append([index for index, _ in parts[1:]])
+        values = np.concatenate([trace for _, trace in parts])
+        keep = extrema_indices(times, values, YEAR_OVERVIEW_BINS, edges=edges)
+        traces[key] = times[keep], values[keep]
+    for neighbor in (before, after):
+        if neighbor is not None:
+            del runs[neighbor.positions.start]
+    first, last = adjacent[0], adjacent[-1]
+    runs[first.positions.start] = _OverviewRun(
+        slice(first.positions.start, last.positions.stop),
+        (first.bounds[0], last.bounds[1]),
+        traces,
+    )
+
+
 class TimeseriesWindow:
     """Reuse loaded data and coalesce requests while a read is in flight."""
 
@@ -84,10 +118,10 @@ class TimeseriesWindow:
         self._selection: streams.Params | None = None
         self._closed = False
         self._wanted: _Request | None = None
-        self._loaded: dict[bool, tuple[_Request, WindowResult]] = {}
-        self._year_history: dict[_Request, tuple[WindowResult, int]] = {}
-        self._preview_runs: tuple[slice, ...] = ()
-        self._combined_preview: WindowResult | None = None
+        self._loaded: tuple[_Request, WindowResult] | None = None
+        self._preview_parts: PreviewParts | None = None
+        self._overview_runs: dict[int, _OverviewRun] = {}
+        self._overview_failed: _Request | None = None
         self._error = ""
         self._timeout = None
         self._delivery = None
@@ -106,74 +140,12 @@ class TimeseriesWindow:
         )
 
     def _covered(self, request: _Request) -> WindowResult | None:
-        exact = self._loaded.get(False)
-        if exact is not None and exact[0].covers(request):
-            return exact[1]
-        for saved in reversed(self._year_history):
-            if saved.covers(request):
-                return self._year_history[saved][0]
-        preview = self._loaded.get(True)
-        if preview is not None and preview[0] == request:
-            return self._year_preview(*preview)
+        if self._loaded is None:
+            return None
+        saved, result = self._loaded
+        if saved == request or (self.pane != "left" and saved.covers(request)):
+            return result
         return None
-
-    def _save_window(self, request: _Request, result: WindowResult, runs: tuple[slice, ...]) -> None:
-        traces, status, _ = result
-        self._loaded[bool(status)] = (request, result)
-        if self.pane != "left":
-            return
-        self._combined_preview = None
-        if status:
-            self._preview_runs = runs
-        elif traces:
-            time_indexes = {id(times): times for times, _ in traces.values()}
-            size = sum(times.nbytes for times in time_indexes.values()) + sum(
-                values.nbytes for _, values in traces.values()
-            )
-            if size <= YEAR_HISTORY_MAX_BYTES:
-                self._year_history[request] = result, size
-                while (
-                    len(self._year_history) > YEAR_HISTORY_MAX_WINDOWS
-                    or sum(size for _, size in self._year_history.values()) > YEAR_HISTORY_MAX_BYTES
-                ):
-                    del self._year_history[next(iter(self._year_history))]
-
-    def _year_preview(self, request: _Request, result: WindowResult) -> WindowResult:
-        """Draw matching exact windows over a sampled preview without fetching again."""
-        if self._combined_preview is not None:
-            return self._combined_preview
-        preview, status, coverage = result
-        if not coverage or not self._year_history:
-            return result
-        start, end = request.bounds
-        windows = []
-        for saved, ((traces, _, _), _) in self._year_history.items():
-            lo, hi = max(start, saved.bounds[0]), min(end, saved.bounds[1])
-            if lo <= hi and preview.keys() <= traces.keys():
-                windows.append(((lo, hi), traces))
-        if not windows:
-            return result
-        combined = merge_coverage(coverage + tuple(bounds for bounds, _ in windows))
-        keys = tuple(preview)
-        times = preview[keys[0]][0]
-        # The reader selects the same timestamps for every trace, so the merge can share one time axis.
-        parts = [
-            (times[run], np.column_stack([preview[key][1][run] for key in keys]))
-            for run in self._preview_runs
-        ]
-        exact = []
-        for bounds, saved in windows:
-            index = saved[keys[0]][0]
-            if index.tz is not None:
-                index = index.tz_convert("UTC").tz_localize(None)
-            lo, hi = bounds
-            visible = slice(index.searchsorted(lo), index.searchsorted(hi, side="right"))
-            values = np.column_stack([saved[key][1][visible] for key in keys])
-            exact.append((bounds, (index[visible], values)))
-        times, values = merge_timeseries_samples(parts, exact, combined)
-        traces = {key: (times, values[:, column]) for column, key in enumerate(keys)}
-        self._combined_preview = traces, status, combined
-        return self._combined_preview
 
     def request(
         self,
@@ -193,6 +165,7 @@ class TimeseriesWindow:
         if request != self._wanted:
             self._wanted = request
             self._error = ""
+            self._overview_failed = None
             self._cancel_timeout()
             active_covers = False
             if self._active is not None:
@@ -205,6 +178,8 @@ class TimeseriesWindow:
             if covered is not None:
                 with measure_operation(f"{self._operation_name}.covered"):
                     count(f"{self._operation_name}.coverage_hit")
+                if self.doc is not None and self._can_complete(request, covered):
+                    self._queue_overview(time_dim, depth_dim)
             elif not active_covers and self.doc is not None:
                 self._timeout = self.doc.add_timeout_callback(
                     lambda: self._start(time_dim, depth_dim), 75
@@ -216,11 +191,8 @@ class TimeseriesWindow:
         previous = {}
         coverage = ()
         status = self._error or "Loading window…"
-        if self.pane == "left" and self._loaded:
-            preview = self._loaded.get(True)
-            previous, previous_status, coverage = (
-                self._year_preview(*preview) if preview is not None else self._loaded[False][1]
-            )
+        if self.pane == "left" and self._loaded is not None:
+            _, (previous, previous_status, coverage) = self._loaded
             if previous and previous_status:
                 status = f"{previous_status} · {status}"
         return previous, status, coverage
@@ -245,16 +217,16 @@ class TimeseriesWindow:
             handle, op = self._delivery
             if not session_destroyed:
                 self.doc.remove_next_tick_callback(handle)
-            op.finish(status="cancelled")
+            if op is not None:
+                op.finish(status="cancelled")
             self._delivery = None
         if self._active is not None:
             _, _, task = self._active
             task.cancel()
             self._active = None
-        self._loaded.clear()
-        self._year_history.clear()
-        self._preview_runs = ()
-        self._combined_preview = None
+        self._loaded = None
+        self._preview_parts = None
+        self._overview_runs = {}
         self.doc = None
 
     def clear_selection(self) -> None:
@@ -272,23 +244,41 @@ class TimeseriesWindow:
             not self._is_current()
             or request is None
             or self._active is not None
-            or self._covered(request) is not None
         ):
             return
+        covered = self._covered(request)
         stop = Event()
-        task = asyncio.create_task(self._load(request, time_dim, depth_dim, stop))
+        if covered is None:
+            task = asyncio.create_task(self._load(request, time_dim, depth_dim, stop))
+        elif self._can_complete(request, covered) and self._preview_parts is not None:
+            task = asyncio.create_task(
+                self._load_overview(request, time_dim, depth_dim, self._preview_parts, stop)
+            )
+        else:
+            return
         self._active = (request, stop, task)
+
+    def _can_complete(self, request: _Request, result: WindowResult) -> bool:
+        return (
+            self.pane == "left" and result[1] == "Sampled preview"
+            and self._preview_parts is not None and self._overview_failed != request
+        )
+
+    def _queue_overview(self, time_dim: str, depth_dim: str | None) -> None:
+        self._timeout = self.doc.add_timeout_callback(
+            lambda: self._start(time_dim, depth_dim), YEAR_OVERVIEW_DELAY_MS
+        )
 
     def _read(
         self, request: _Request, time_dim: str, depth_dim: str | None, stop: Event
-    ) -> tuple[WindowResult, tuple[slice, ...]]:
-        """Materialize selected sites and keep sampled run offsets for future merging."""
+    ) -> tuple[WindowResult, PreviewParts | None]:
+        """Materialize selected sites and keep raw preview blocks for the overview."""
         view, group, variable = self.context
         start, end = request.bounds
         traces: Traces = {}
         status = ""
         coverage = ()
-        runs = ()
+        preview = None
         year = self.pane == "left"
         with measure_operation(f"{self._operation_name}.read"):
             if year:
@@ -301,6 +291,8 @@ class TimeseriesWindow:
                     sites={site.entity: None if site.single_trace else site.depths for site in request.sites},
                     cancelled=stop.is_set,
                 )
+                if coverage:
+                    preview = parts_by_site
             for site in request.sites:
                 if stop.is_set():
                     break
@@ -320,10 +312,111 @@ class TimeseriesWindow:
                     )
                 if not parts:
                     continue
-                times, values, runs = _plot_samples(parts, time_dim, depth_dim)
+                times, values = _plot_samples(parts, time_dim, depth_dim)
                 for column, depth in enumerate(site.depths):
                     traces[(site.entity, depth)] = (times, values[:, column])
-        return (traces, status, coverage), runs
+        return (traces, status, coverage), preview
+
+    def _read_overview(
+        self, request: _Request, time_dim: str, depth_dim: str | None,
+        preview: PreviewParts, runs: dict[int, _OverviewRun], stop: Event,
+    ) -> Iterator[WindowResult]:
+        """Reduce each newly read block and yield a frame with current coverage."""
+        view, group, variable = self.context
+        start, end = request.bounds
+        edges = np.linspace(start.value, end.value, YEAR_OVERVIEW_BINS + 1)[1:-1]
+        for block in self.client.iter_timeseries_overview(
+            view, group, variable=variable, start=start, end=end,
+            sites={site.entity: None if site.single_trace else site.depths for site in request.sites},
+            preview=preview, cancelled=stop.is_set,
+            covered=tuple(run.positions for run in runs.values()),
+        ):
+            if stop.is_set():
+                return
+            if block.parts:
+                traces: Traces = {}
+                for site in request.sites:
+                    times, values = _plot_samples((block.parts[site.entity],), time_dim, depth_dim)
+                    if times.tz is not None:
+                        times = times.tz_convert("UTC").tz_localize(None)
+                    for column, depth in enumerate(site.depths):
+                        samples = values[:, column]
+                        keep = extrema_indices(times, samples, YEAR_OVERVIEW_BINS, edges=edges)
+                        traces[site.entity, depth] = times[keep], samples[keep]
+                _add_overview_run(runs, _OverviewRun(block.positions, (times[0], times[-1]), traces), edges)
+            if block.from_preview:
+                continue
+
+            ordered = [runs[position] for position in sorted(runs)]
+            if block.complete:
+                if len(ordered) != 1:
+                    raise ValueError("The completed year overview must cover one continuous run of time blocks")
+                yield ordered[0].traces, "Full-range overview", ()
+                return
+            coverage = merge_coverage(tuple(run.bounds for run in ordered))
+            result = {
+                key: join_timeseries_runs([run.traces[key] for run in ordered], coverage)
+                for key in ordered[0].traces
+            }
+            yield result, "Sampled preview", coverage
+
+    async def _load_overview(
+        self, request: _Request, time_dim: str, depth_dim: str | None, preview: PreviewParts, stop: Event,
+    ) -> None:
+        updates = self._read_overview(request, time_dim, depth_dim, preview, self._overview_runs, stop)
+        completed = False
+        with measure_operation(f"{self._operation_name}.overview"):
+            try:
+                while self._is_current() and not stop.is_set():
+                    result = await asyncio.to_thread(next, updates, None)
+                    if result is None or stop.is_set() or not self._is_current():
+                        break
+                    completed = result[1] == "Full-range overview"
+                    await self._publish_overview(request, result, completed, stop)
+                    if completed:
+                        break
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.exception("Time-series overview read failed")
+        if not self._is_current():
+            return
+
+        def finish() -> None:
+            self._delivery = None
+            self._active = None
+            if not self._is_current():
+                return
+            if request == self._wanted and not stop.is_set():
+                if not completed:
+                    self._overview_failed = request
+            elif self._timeout is None:
+                self._start(time_dim, depth_dim)
+
+        self._delivery = (self.doc.add_next_tick_callback(finish), None)
+
+    async def _publish_overview(
+        self, request: _Request, result: WindowResult, completed: bool, stop: Event,
+    ) -> None:
+        """Wait for one document update before starting the next read."""
+        applied = asyncio.get_running_loop().create_future()
+
+        def apply() -> None:
+            self._delivery = None
+            try:
+                if not self._is_current() or stop.is_set() or request != self._wanted:
+                    return
+                self._loaded = request, result
+                if completed:
+                    self._preview_parts = None
+                    self._overview_runs = {}
+                self.changed.event(revision=self.changed.revision + 1)
+            finally:
+                if not applied.done():
+                    applied.set_result(None)
+
+        self._delivery = (self.doc.add_next_tick_callback(apply), None)
+        await applied
 
     async def _load(
         self, request: _Request, time_dim: str, depth_dim: str | None, stop: Event
@@ -331,10 +424,10 @@ class TimeseriesWindow:
         op = operation(self._operation_name, sites=len(request.sites))
         status = ""
         coverage = ()
-        runs = ()
+        preview = None
         with op.activate():
             try:
-                (traces, status, coverage), runs = await asyncio.to_thread(
+                (traces, status, coverage), preview = await asyncio.to_thread(
                     self._read, request, time_dim, depth_dim, stop
                 )
             except asyncio.CancelledError:
@@ -362,7 +455,9 @@ class TimeseriesWindow:
             ):
                 self._error = "Window load failed" if traces is None else ""
                 if traces is not None:
-                    self._save_window(request, (traces, status, coverage), runs)
+                    self._loaded = request, (traces, status, coverage)
+                    self._preview_parts = preview
+                    self._overview_runs = {}
                 with measure_operation(f"{self._operation_name}.update"):
                     if traces is not None:
                         count(
@@ -370,6 +465,8 @@ class TimeseriesWindow:
                             sum(len(times) for times, _ in traces.values()),
                         )
                     self.changed.event(revision=self.changed.revision + 1)
+                if preview is not None and self._wanted == request and self._timeout is None:
+                    self._queue_overview(time_dim, depth_dim)
                 op.finish(status="error" if self._error else "ok")
             else:
                 op.finish(status="cancelled")

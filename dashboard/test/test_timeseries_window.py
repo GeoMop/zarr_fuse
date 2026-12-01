@@ -83,6 +83,17 @@ def _request(client, **kwargs):
     return client.get_timeseries_window_data("test", "/sensors", **(args | kwargs))
 
 
+@pytest.mark.parametrize(("blocks", "budget", "expected"), [
+    (5, 8, 5), (15, 8, 3), (35, 8, 7), (100, 8, 8),
+])
+def test_year_preview_scales_first_frame_to_visible_time_blocks(blocks, budget, expected):
+    from dashboard.data import _preview_time_slices
+
+    slices, sampled = _preview_time_slices(0, blocks * 16, 16, budget)
+    assert sum((part.stop - part.start) // 16 for part in slices) == expected
+    assert sampled == (blocks > budget)
+
+
 def test_year_preview_counts_storage_chunks_and_preserves_selected_values(source):
     client, ds, store, _ = source
     result, status, coverage = client.get_timeseries_preview(

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from math import prod
@@ -28,6 +28,7 @@ from dashboard.perf_summary import count, stage
 
 YEAR_PREVIEW_MAX_GETS = 24
 YEAR_PREVIEW_MAX_DECODED_BYTES = 16 * 1024**2
+YEAR_PREVIEW_PERCENT = 20
 
 
 @dataclass
@@ -43,6 +44,54 @@ class ViewHandle:
     name: str
     schema_path: Path
     store_uri: str
+
+
+PreviewParts = dict[int, list[xr.DataArray]]
+
+
+@dataclass(frozen=True)
+class OverviewBlock:
+    """A time block and the selected values it contributes to an overview."""
+
+    positions: slice
+    parts: dict[int, xr.DataArray]
+    from_preview: bool = False
+    complete: bool = False
+
+
+@dataclass(frozen=True)
+class _TimeseriesChunkPlan:
+    array: xr.DataArray
+    fields: SchemaFieldsConfig
+    time_index: pd.DatetimeIndex
+    first: int
+    last: int
+    time_chunk: int
+    blocks_per_batch: int
+    gets_per_block: int
+    selections: list[dict[str, list[int]]]
+    sites: dict[int, tuple[int, ...] | None]
+
+    def read(self, run: slice, cancelled: Callable[[], bool]) -> dict[int, xr.DataArray]:
+        """Load a single time batch, sharing chunks between nearby boreholes."""
+        parts: dict[int, xr.DataArray] = {}
+        depth_dim = self.fields.vertical
+        entity_dim = self.fields.entity
+        for selectors in self.selections:
+            if cancelled():
+                return {}
+            with stage("timeseries_window.read"):
+                loaded = self.array.isel({self.fields.time: run, **selectors}).load()
+            depth_positions = {
+                depth: pos for pos, depth in enumerate(selectors.get(depth_dim, []))
+            }
+            for pos, entity in enumerate(selectors[entity_dim]):
+                part = loaded.isel({entity_dim: pos})
+                depths = self.sites[entity]
+                if depth_dim in selectors and depths is not None:
+                    part = part.isel({depth_dim: [depth_positions[depth] for depth in depths]})
+                parts[entity] = part
+        return parts
 
 
 class _TimeseriesWindowCache:
@@ -558,22 +607,18 @@ class LocalClient:
             "single_trace": single_trace,
         }
 
-    def get_timeseries_preview(
+    def _plan_timeseries_chunks(
         self,
         view_name: str,
         group_path: str,
-        *,
         variable: str,
         start: str | datetime | np.datetime64,
         end: str | datetime | np.datetime64,
         sites: dict[int, tuple[int, ...] | None],
-        max_gets: int = YEAR_PREVIEW_MAX_GETS,
-        max_decoded_bytes: int = YEAR_PREVIEW_MAX_DECODED_BYTES,
-        cancelled: Callable[[], bool] = lambda: False,
-    ) -> tuple[dict[int, list[xr.DataArray]], str, tuple[tuple[pd.Timestamp, pd.Timestamp], ...]]:
-        """Read a year viewport and return site runs, status, and sampled UTC intervals."""
-        if not sites or cancelled():
-            return {}, "", ()
+        max_gets: int,
+        max_decoded_bytes: int,
+    ) -> _TimeseriesChunkPlan | str:
+        """Resolve the time slice and count the chunks touched by each time block."""
         ds, fields, time_index = self._timeseries_group(
             self._timeseries_window_cache, view_name, group_path.strip("/"), backend_indexing=True
         )
@@ -588,7 +633,7 @@ class LocalClient:
             or not {fields.time, fields.entity} <= set(array.dims)
             or set(array.dims) - {fields.time, fields.entity, fields.vertical}
         ):
-            return {}, "Preview unavailable for this chunk layout", ()
+            return "Preview unavailable for this chunk layout"
 
         chunks = dict(zip(array.dims, stored))
         start, end = _utc_bounds(start, end)
@@ -596,7 +641,7 @@ class LocalClient:
             start, end = start.tz_localize("UTC"), end.tz_localize("UTC")
         first, last = bisect_left(time_index, start), bisect_right(time_index, end)
         if first >= last:
-            return {}, "", ()
+            return ""
 
         # Group sites that share a storage chunk so we only decode that chunk once.
         groups: dict[int, list[int]] = {}
@@ -624,39 +669,115 @@ class LocalClient:
                 gets_per_block += 1
             selections.append(selectors)
         if not gets_per_block:
-            return {}, "", ()
+            return ""
 
         time_chunk = chunks[fields.time]
         stored_dtype = np.dtype(array.encoding.get("dtype", array.dtype))
         bytes_per_chunk = prod(stored) * max(array.dtype.itemsize, stored_dtype.itemsize)
         allowed_blocks = min(max_gets, max_decoded_bytes // bytes_per_chunk) // gets_per_block
-        runs, sampled = _preview_time_slices(first, last, time_chunk, allowed_blocks)
+        return _TimeseriesChunkPlan(
+            array, fields, time_index, first, last, time_chunk, allowed_blocks,
+            gets_per_block, selections, sites,
+        )
+
+    def get_timeseries_preview(
+        self,
+        view_name: str,
+        group_path: str,
+        *,
+        variable: str,
+        start: str | datetime | np.datetime64,
+        end: str | datetime | np.datetime64,
+        sites: dict[int, tuple[int, ...] | None],
+        max_gets: int = YEAR_PREVIEW_MAX_GETS,
+        max_decoded_bytes: int = YEAR_PREVIEW_MAX_DECODED_BYTES,
+        cancelled: Callable[[], bool] = lambda: False,
+    ) -> tuple[PreviewParts, str, tuple[tuple[pd.Timestamp, pd.Timestamp], ...]]:
+        """Read a year viewport and return site runs, status, and sampled UTC intervals."""
+        if not sites or cancelled():
+            return {}, "", ()
+        plan = self._plan_timeseries_chunks(
+            view_name, group_path, variable, start, end, sites, max_gets, max_decoded_bytes
+        )
+        if isinstance(plan, str):
+            return {}, plan, ()
+        runs, sampled = _preview_time_slices(plan.first, plan.last, plan.time_chunk, plan.blocks_per_batch)
         if not runs:
             return {}, "Selection exceeds read budget", ()
 
-        count("timeseries.preview.estimated_gets", gets_per_block * sum(
-            (run.stop - 1) // time_chunk - run.start // time_chunk + 1 for run in runs
+        count("timeseries.preview.estimated_gets", plan.gets_per_block * sum(
+            (run.stop - 1) // plan.time_chunk - run.start // plan.time_chunk + 1 for run in runs
         ))
-        parts: dict[int, list[xr.DataArray]] = {entity: [] for entity in sites}
+        parts: PreviewParts = {entity: [] for entity in sites}
         for run in runs:
-            for selectors in selections:
-                if cancelled():
-                    return {}, "", ()
-                with stage("timeseries_window.read"):
-                    loaded = array.isel({fields.time: run, **selectors}).load()
-                depths = selectors.get(depth_dim, [])
-                depth_positions = {depth: pos for pos, depth in enumerate(depths)}
-                for pos, entity in enumerate(selectors[fields.entity]):
-                    part = loaded.isel({fields.entity: pos})
-                    if depth_dim in chunks and sites[entity] is not None:
-                        part = part.isel({depth_dim: [depth_positions[depth] for depth in sites[entity]]})
-                    parts[entity].append(part)
+            for entity, part in plan.read(run, cancelled).items():
+                parts[entity].append(part)
+            if cancelled():
+                return {}, "", ()
         if not sampled:
             return parts, "", ()
         coverage = tuple(
-            _utc_bounds(time_index[run.start], time_index[run.stop - 1]) for run in runs
+            _utc_bounds(plan.time_index[run.start], plan.time_index[run.stop - 1]) for run in runs
         )
         return parts, "Sampled preview", coverage
+
+    def iter_timeseries_overview(
+        self,
+        view_name: str,
+        group_path: str,
+        *,
+        variable: str,
+        start: pd.Timestamp,
+        end: pd.Timestamp,
+        sites: dict[int, tuple[int, ...] | None],
+        preview: PreviewParts,
+        cancelled: Callable[[], bool],
+        covered: tuple[slice, ...] = (),
+    ) -> Iterator[OverviewBlock]:
+        """Reuse preview runs, then yield one unread time block at a time."""
+        if cancelled():
+            return
+        plan = self._plan_timeseries_chunks(
+            view_name, group_path, variable, start, end, sites,
+            YEAR_PREVIEW_MAX_GETS, YEAR_PREVIEW_MAX_DECODED_BYTES,
+        )
+        if isinstance(plan, str) or not plan.blocks_per_batch:
+            return
+        runs, sampled = _preview_time_slices(plan.first, plan.last, plan.time_chunk, plan.blocks_per_batch)
+        # Match the raw preview from this request by position, including duplicate timestamps.
+        if not sampled or any(len(preview[entity]) != len(runs) for entity in sites):
+            return
+
+        def loaded(run: slice) -> bool:
+            return any(saved.start <= run.start and run.stop <= saved.stop for saved in covered)
+
+        for number, run in enumerate(runs):
+            if cancelled():
+                return
+            if not loaded(run):
+                yield OverviewBlock(run, {entity: preview[entity][number] for entity in sites}, from_preview=True)
+
+        missing = []
+        next_index = plan.first
+        for run in [*runs, slice(plan.last, plan.last)]:
+            while next_index < run.start:
+                block_end = min(run.start, (next_index // plan.time_chunk + 1) * plan.time_chunk)
+                block = slice(next_index, block_end)
+                if not loaded(block):
+                    missing.append(block)
+                next_index = block_end
+            next_index = run.stop
+
+        if not missing:
+            # A resumed worker may already have the last block, even if its delivery was cancelled.
+            yield OverviewBlock(slice(plan.first, plan.last), {}, complete=True)
+        for number, block in enumerate(missing, start=1):
+            if cancelled():
+                return
+            batch = plan.read(block, cancelled)
+            if cancelled():
+                return
+            yield OverviewBlock(block, batch, complete=number == len(missing))
 
     def get_timeseries_window_data(
         self,
@@ -766,10 +887,12 @@ def _preview_time_slices(
         return [slice(first, last)], False
     if budget <= 0:
         return [], True
-    if budget == 1:
+    # Keep both ends of a sparse preview whenever the storage budget allows it.
+    initial = min(budget, max(2, (blocks * YEAR_PREVIEW_PERCENT + 99) // 100))
+    if initial == 1:
         chosen = [last_block]
     else:
-        chosen = [first_block + i * (blocks - 1) // (budget - 1) for i in range(budget)]
+        chosen = [first_block + i * (blocks - 1) // (initial - 1) for i in range(initial)]
     runs: list[slice] = []
     for block in chosen:
         start = max(first, block * chunk)

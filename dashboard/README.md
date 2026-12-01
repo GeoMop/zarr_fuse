@@ -56,16 +56,20 @@ DASHBOARD_PROFILE=1             # enables structured timing output via
 ### Year-scale time series
 
 The year pane reads the same Zarr source as the month and day panes. It uses the selected boreholes,
-depths and visible time range to estimate the number and decoded size of measurement chunks.
-Each year request has a budget of 24 measurement chunks and 16 MiB of decoded measurement data.
+depths and full time range to estimate the number and decoded size of measurement chunks.
+The initial read has a budget of 24 measurement chunks and 16 MiB of decoded measurement data.
 
-When the estimate fits the read budget, the pane reads all selected measurements in that interval.
-Wider intervals may show a **Sampled preview** drawn from a selection of time blocks across the
-viewport. The **Loaded periods** strip just above the date labels marks which blocks were fetched.
-Breaks in the line over the strip indicate missing measurements in those blocks. Zoom into an
-interval to load the original measurements and hide the strip. When you zoom back out, recently
-visited exact intervals stay visible and extend the strip. At dense scales the plot can also
-reduce the points sent to the browser.
+When the estimate fits that budget, the pane reads all selected measurements in the interval.
+Longer histories start with a **Sampled preview** of roughly 20% of their time blocks,
+subject to the read budget. The preview spreads those blocks across the interval. The backend
+reads the remaining time blocks one by one and updates both the chart and its **Loaded periods**
+strip after each block. When all the blocks have been read, the pane shows a **Full-range overview**.
+The overview keeps the first, last, lowest, and highest readings in each time bin and preserves
+breaks for missing values.
+
+Zooming and panning the year pane redraw the available overview points while the background scan
+continues. Use the day pane for exact measurements. At dense scales the plot can reduce the points
+sent to the browser.
 
 **Reload Data** refreshes the source snapshot and clears the remembered windows. The year pane
 uses the updated time axis as soon as the dashboard reloads.

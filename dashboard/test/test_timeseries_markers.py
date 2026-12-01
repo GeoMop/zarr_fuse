@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 from bokeh.models import GlyphRenderer, Scatter
 
+from dashboard import timeseries_requests
 from dashboard.multi_time_views import build_timeseries_views
 from dashboard.test.test_right_timeseries import (
     _curves,
@@ -19,9 +20,10 @@ from dashboard.test.test_right_timeseries import (
 
 @pytest.mark.parametrize("pane", ["left", "mid", "right"])
 def test_indicator_markers_are_inside_the_visible_window(
-    pane, setup_right
+    pane, setup_right, monkeypatch
 ):
     """Each pane places indicator markers inside its Bokeh x-range."""
+    monkeypatch.setattr(timeseries_requests, "YEAR_OVERVIEW_DELAY_MS", 60_000)
     _, data, state, _ = setup_right
     async def run():
         windows = _windows(data, _Document())
@@ -34,27 +36,31 @@ def test_indicator_markers_are_inside_the_visible_window(
                 pd.Timestamp(value)
                 for value in (plot.state.x_range.start, plot.state.x_range.end)
             )
-            markers = [
-                renderer
-                for renderer in plot.state.renderers
-                if isinstance(renderer, GlyphRenderer)
-                and isinstance(renderer.glyph, Scatter)
-            ]
-            assert markers
-            for renderer in markers:
-                times = pd.to_datetime(renderer.data_source.data["time"])
-                assert (times >= start).all() and (times <= end).all()
-            if pane == "left":
-                _pan(view, "2024-01-03", "2024-01-04")
-                await _until(lambda: windows["left"].changed.revision == 2)
-                zoomed_times = pd.DatetimeIndex(_curves(view)[0].dimension_values(0))
-                assert len(zoomed_times) == 25
-                _pan(view, start, end)
-                assert windows["left"].changed.revision == 2
-                assert zoomed_times.isin(_curves(view)[0].dimension_values(0)).all()
+            def check_markers(lo, hi):
+                markers = [
+                    renderer
+                    for renderer in plot.state.renderers
+                    if isinstance(renderer, GlyphRenderer) and isinstance(renderer.glyph, Scatter)
+                ]
+                assert markers
                 for renderer in markers:
                     times = pd.to_datetime(renderer.data_source.data["time"])
-                    assert (times >= start).all() and (times <= end).all()
+                    assert (times >= lo).all() and (times <= hi).all()
+
+            check_markers(start, end)
+            if pane == "left":
+                lo, hi = pd.Timestamp("2024-01-01T01:00"), pd.Timestamp("2024-01-01T12:00")
+                revision = windows["left"].changed.revision
+                preview_times = pd.DatetimeIndex(_curves(view)[0].dimension_values(0))
+                _pan(view, lo, hi)
+                zoomed_times = pd.DatetimeIndex(_curves(view)[0].dimension_values(0))
+                assert len(zoomed_times) == 12
+                assert zoomed_times.equals(preview_times[(preview_times >= lo) & (preview_times <= hi)])
+                check_markers(lo, hi)
+                _pan(view, start, end)
+                assert windows["left"].changed.revision == revision
+                assert preview_times.equals(pd.DatetimeIndex(_curves(view)[0].dimension_values(0)))
+                check_markers(start, end)
             state.clear()
             assert not len(_curves(view)[0])
         finally:
