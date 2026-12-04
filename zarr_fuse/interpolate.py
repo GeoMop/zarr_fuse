@@ -299,8 +299,18 @@ def interpolate_ds(ds_update: xr.Dataset, ds_existing: xr.Dataset,
 
     # Phase 3: interpolate ds_sorted to new coords
     dim_sorters = {d: sorter for d, (sorter, _) in dim_idx_sort.items()}
-    ds_sorted = ds_update.isel(**dim_sorters)
+    
+    # Dataset.interp() interpolates numeric and datetime-like values and defaults to the 'nearest'
+    # lookup for booleans, objects, and fixed-length Unicode (U).
+    # However xarray 2026.09 drops variable-length strings (kind T) and fixed-length bytes (S) along interpolated axes.
+    # 
+    # Following is a workaround for that. The 'S' kind is not used in schema so no use for it.
+    # Casting T to object enables nearest lookup and lets where() insert NaN.
+    vlen_str = {name: da.astype(object) for name, da in ds_update.data_vars.items() if da.dtype.kind == "T"}
+    ds_sorted = ds_update.assign(vlen_str).isel(**dim_sorters)
 
+
+    # Catch case of single value coordinates, these must be interpolated by nearest.
     nearest_coords = {
         dim: coords
         for dim, coords in interp_coords.items()
