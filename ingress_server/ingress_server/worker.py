@@ -3,6 +3,7 @@ import logging
 import warnings
 
 import zarr_fuse as zf
+import polars as pl
 import xarray as xr
 from pathlib import Path
 
@@ -88,6 +89,9 @@ def _extract_one(app_config: AppConfig, ref: FileRef | Path) -> ExtractedItem:
 
 def _store_one(item: ExtractedItem) -> None:
     metadata = item.metadata
+    if isinstance(item.obj, pl.DataFrame) and item.obj.is_empty():
+        LOG.warning("No values in %s, nothing to store", item.ref)
+        return
 
     try:
         root = zf.open_store(item.schema_path)
