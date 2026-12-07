@@ -108,6 +108,23 @@ def check_sorted_coord_values(
     return False
 
 
+def _step_range(schema: Coord) -> np.ndarray:
+    """Minimal and maximal step of the coordinate values given by its step_limits, in the coordinate units."""
+    return schema.unit.delta_array(
+        np.array([schema.step_limits.start, schema.step_limits.end]),
+        from_unit=schema.step_limits.unit,
+        dtype=schema.dtype,
+    )
+
+
+def _bridged_gaps(source: np.ndarray, target: np.ndarray, max_step) -> np.ndarray:
+    """Mask of target values that lie inside a gap of the sorted source values longer than max_step."""
+    pos = np.searchsorted(source, target)
+    left = source[np.clip(pos - 1, 0, len(source) - 1)]
+    right = source[np.clip(pos, 0, len(source) - 1)]
+    return (right != target) & (right - left > max_step)
+
+
 def sort_by_coord(new_values:np.ndarray, old_values:np.ndarray,
                   schema: Coord, log:logging.Logger)\
     -> Tuple[np.ndarray, int]:
@@ -233,13 +250,7 @@ def interpolate_coord(new_values:np.ndarray, old_values:np.ndarray,
     else:
         # Constrained coordinates step.
         # Construct adjusted coordinates grid.
-        step_values = np.array([schema.step_limits.start, schema.step_limits.end])
-        step_range = schema.unit.delta_array(
-            step_values,
-            from_unit=schema.step_limits.unit,
-            dtype=schema.dtype,
-        )
-
+        step_range = _step_range(schema)
 
         if last_old < new_append[0]:
             extension_part = np.concatenate(
@@ -366,6 +377,20 @@ def interpolate_ds(ds_update: xr.Dataset, ds_existing: xr.Dataset,
             fill_value=False,
         )
         ds_interpolated[var_name] = ds_interpolated[var_name].where(~output_nan)
+
+    # A gap of the update longer than the maximal step has no data, do not bridge it.
+    for dim in linear_coords:
+        if not np.isfinite(schema[dim].step_limits.end):
+            continue
+        bridged = _bridged_gaps(
+            schema[dim].decode(ds_sorted[dim].values).magnitude,
+            schema[dim].decode(ds_interpolated[dim].values).magnitude,
+            _step_range(schema[dim])[1],
+        )
+        bridged = xr.DataArray(bridged, dims=dim, coords={dim: ds_interpolated[dim]})
+        for var_name in list(ds_interpolated.data_vars):
+            if dim in ds_interpolated[var_name].dims:
+                ds_interpolated[var_name] = ds_interpolated[var_name].where(~bridged)
     all_coords = {d: c for d, (c, idx) in coords_new}
     ds_interpolated = ds_interpolated.reindex(all_coords, fill_value=np.nan)
 
