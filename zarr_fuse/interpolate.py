@@ -191,6 +191,11 @@ def interpolate_coord(new_values:np.ndarray, old_values:np.ndarray,
             context="New coordinate values",
         )
 
+        if len(old_values) > 0 and new_sorted[0] < old_values[0]:
+            log.error(
+                f"Dimension {schema.name}: values before the first stored value {old_values[0]} "
+                f"can not be added. Rejected coordinates: {new_sorted[new_sorted < old_values[0]]}."
+            )
         old_part_min = new_sorted[0]
         old_range_min = np.searchsorted(old_values, old_part_min, side='left')
         old_part_max = new_sorted[-1]
