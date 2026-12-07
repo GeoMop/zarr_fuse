@@ -655,6 +655,38 @@ def test_interpolate_ds_does_not_spread_nan_values():
     )
 
 
+def test_interpolate_ds_does_not_bridge_update_gaps():
+    """An update gap longer than the maximal coordinate step is not filled by interpolation."""
+    existing_time = np.arange(
+        np.datetime64("2026-04-16T00:00:00"), np.datetime64("2026-04-16T06:30:00"), np.timedelta64(30, "m")
+    )
+    existing_ds = xr.Dataset(
+        {"data": ("date_time", np.full(len(existing_time), np.nan))},
+        coords={"date_time": existing_time},
+    )
+    update_ds = xr.Dataset(
+        {"data": ("date_time", np.array([1.0, 2.0, 7.0]))},
+        coords={"date_time": np.array(
+            ["2026-04-16T00:00:00", "2026-04-16T00:30:00", "2026-04-16T06:00:00"], dtype="datetime64[s]"
+        )},
+    )
+    schema = {
+        "date_time": zf_schema.Coord(_ctx({
+            "name": "date_time",
+            "unit": {"tick": "s", "tz": "UTC"},
+            "source_unit": {"tick": "s", "tz": "UTC"},
+            "sorted": True,
+            "step_limits": [15, 61, "minute"],
+        })),
+    }
+
+    interpolated, _ = interpolate_ds(update_ds, existing_ds, schema)
+
+    expected = np.full(len(existing_time), np.nan)
+    expected[[0, 1, -1]] = [1.0, 2.0, 7.0]
+    np.testing.assert_array_equal(interpolated["data"].values, expected)
+
+
 def test_interpolate_ds_preserves_empty_target_coord():
     existing_ds = xr.Dataset(
         {"data": (("x", "p"), np.array([[10.0, 11.0], [20.0, 21.0]]))},
