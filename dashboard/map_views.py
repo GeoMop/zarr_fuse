@@ -1,7 +1,6 @@
 import logging
 import math
 import os
-import time
 from urllib.parse import urlencode
 
 import cartopy.crs as ccrs
@@ -12,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from dashboard.config import overlay_enabled, find_view_file
+from dashboard import profiling
 from geoviews import tile_sources as gvts
 
 try:
@@ -153,8 +153,9 @@ def _load_overlay(view_config):
     return gv.WMTS(tile_url).opts(alpha=0.9)
 
 
+@profiling.timed("build_map_view")
 def build_map_view(data, tap_stream):
-    start = time.perf_counter()
+    """Build the dashboard map and its selection state."""
     base_map = gvts.OSM()
 
     view_config = data.client.get_view(data.view_name)
@@ -361,9 +362,7 @@ def build_map_view(data, tap_stream):
             framewise=True,
             axiswise=True,
         )
-        result = map_view, map_state
-        print(f"[timing] build_map_view: {time.perf_counter() - start:.3f}s")
-        return result
+        return map_view, map_state
 
     map_df = pd.DataFrame({
         lon_field: lons,
@@ -429,9 +428,7 @@ def build_map_view(data, tap_stream):
             framewise=True,
             axiswise=True,
         )
-        result = map_view, map_state
-        print(f"[timing] build_map_view: {time.perf_counter() - start:.3f}s")
-        return result
+        return map_view, map_state
 
     map_view = (base_map * map_points_dmap).opts(
         xlim=xlim,
@@ -439,6 +436,4 @@ def build_map_view(data, tap_stream):
         framewise=True,
         axiswise=True,
     )
-    result = map_view, map_state
-    print(f"[timing] build_map_view: {time.perf_counter() - start:.3f}s")
-    return result
+    return map_view, map_state
