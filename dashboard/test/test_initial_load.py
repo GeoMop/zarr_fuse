@@ -247,10 +247,10 @@ def test_startup_loads_each_pane_without_a_raw_history_scan(
                                 "NextTickCallback",
                             }:
                                 callback.callback()
-                        for name, view in zip(("left", "mid", "right"), views):
+                        for name, view in zip(("full_range", "month", "day"), views):
                             if name not in ready and len(_curves(view)[0]):
                                 ready[name] = perf_counter() - started
-                        if {"mid", "right"} <= ready.keys():
+                        if {"month", "day"} <= ready.keys():
                             release.set()
                         await asyncio.sleep(0.01)
             finally:
@@ -261,7 +261,7 @@ def test_startup_loads_each_pane_without_a_raw_history_scan(
                         callback(None)
             assert preview_started.is_set()
             if delay_preview:
-                assert ready["left"] >= max(ready["mid"], ready["right"])
+                assert ready["full_range"] >= max(ready["month"], ready["day"])
             counts = [len(_curves(view)[0]) for view in (left, mid, right)]
             assert 0 < counts[0] <= 12 * 16 + 11
             assert counts[1] > counts[2] > 0

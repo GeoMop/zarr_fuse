@@ -621,7 +621,7 @@ def _build_dashboard(
 
     top_left = _placeholder_root("stretch_both", "Loading map view...")
     top_right = _placeholder_root("stretch_both", "Loading plot selection...")
-    bottom_left = _placeholder_root("stretch_both", "Loading year timeseries...")
+    bottom_left = _placeholder_root("stretch_both", "Loading full-range time series...")
     bottom_mid = _placeholder_root("stretch_both", "Loading month timeseries...")
     bottom_right = _placeholder_root("stretch_both", "Loading day timeseries...")
 
@@ -640,7 +640,7 @@ def _build_dashboard(
 
             _retire_windows()
             windows.update(make_timeseries_windows(pn.state.curdoc, data))
-            new_line_left, new_line_mid, new_line_right, new_on_map_tap = build_timeseries_views(
+            new_line_full_range, new_line_month, new_line_day, new_on_map_tap = build_timeseries_views(
                 data,
                 new_map_state,
                 selection_state=selection_state,
@@ -656,9 +656,9 @@ def _build_dashboard(
             map_handlers["on_map_tap"] = new_on_map_tap
             if rebuild_map:
                 _set_root(top_left, _map_pane(new_map_view), label="top_left")
-            _set_root(bottom_left, _line_pane(new_line_left), label="bottom_left")
-            _set_root(bottom_mid, _line_pane(new_line_mid), label="bottom_mid")
-            _set_root(bottom_right, _line_pane(new_line_right), label="bottom_right")
+            _set_root(bottom_left, _line_pane(new_line_full_range), label="bottom_left")
+            _set_root(bottom_mid, _line_pane(new_line_month), label="bottom_mid")
+            _set_root(bottom_right, _line_pane(new_line_day), label="bottom_right")
 
     def on_store_change(event):
         if event.new and event.new != view_name:
@@ -859,7 +859,7 @@ def _build_dashboard(
                 line_roots = (bottom_left, bottom_mid, bottom_right)
                 try:
                     windows.update(make_timeseries_windows(pn.state.curdoc, data))
-                    left, mid, right, on_map_tap = build_timeseries_views(
+                    full_range, month, day, on_map_tap = build_timeseries_views(
                         data,
                         map_state,
                         selection_state=selection_state,
@@ -876,7 +876,9 @@ def _build_dashboard(
                     report_failure("Timeseries", exc, *line_roots)
                 else:
                     map_handlers["on_map_tap"] = on_map_tap
-                    for root, line, label in zip(line_roots, (left, mid, right), ("bottom_left", "bottom_mid", "bottom_right")):
+                    for root, line, label in zip(
+                        line_roots, (full_range, month, day), ("bottom_left", "bottom_mid", "bottom_right")
+                    ):
                         try:
                             _set_root(root, _line_pane(line), label=label)
                         except Exception as exc:  # noqa: BLE001 - the other timeseries panes are independent

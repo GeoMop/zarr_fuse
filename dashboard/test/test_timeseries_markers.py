@@ -18,7 +18,7 @@ from dashboard.test.test_right_timeseries import (
 )
 
 
-@pytest.mark.parametrize("pane", ["left", "mid", "right"])
+@pytest.mark.parametrize("pane", ["full_range", "month", "day"])
 def test_indicator_markers_are_inside_the_visible_window(
     pane, setup_right, monkeypatch
 ):
@@ -28,7 +28,7 @@ def test_indicator_markers_are_inside_the_visible_window(
     async def run():
         windows = _windows(data, _Document())
         left, mid, right, *_ = build_timeseries_views(data, {}, state, windows=windows)
-        view = {"left": left, "mid": mid, "right": right}[pane]
+        view = {"full_range": left, "month": mid, "day": right}[pane]
         try:
             plot = hv.renderer("bokeh").get_plot(view)
             await _until(lambda: len(_curves(view)[0]) > 0)
@@ -48,9 +48,9 @@ def test_indicator_markers_are_inside_the_visible_window(
                     assert (times >= lo).all() and (times <= hi).all()
 
             check_markers(start, end)
-            if pane == "left":
+            if pane == "full_range":
                 lo, hi = pd.Timestamp("2024-01-01T01:00"), pd.Timestamp("2024-01-01T12:00")
-                revision = windows["left"].changed.revision
+                revision = windows["full_range"].changed.revision
                 preview_times = pd.DatetimeIndex(_curves(view)[0].dimension_values(0))
                 _pan(view, lo, hi)
                 zoomed_times = pd.DatetimeIndex(_curves(view)[0].dimension_values(0))
@@ -58,7 +58,7 @@ def test_indicator_markers_are_inside_the_visible_window(
                 assert zoomed_times.equals(preview_times[(preview_times >= lo) & (preview_times <= hi)])
                 check_markers(lo, hi)
                 _pan(view, start, end)
-                assert windows["left"].changed.revision == revision
+                assert windows["full_range"].changed.revision == revision
                 assert preview_times.equals(pd.DatetimeIndex(_curves(view)[0].dimension_values(0)))
                 check_markers(start, end)
             state.clear()

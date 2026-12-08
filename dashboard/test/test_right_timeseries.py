@@ -39,9 +39,9 @@ class _Document:
 def _windows(data, doc=None, *, right=None):
     return {
         pane: right
-        if pane == "right" and right is not None
+        if pane == "day" and right is not None
         else TimeseriesWindow(doc, data, pane=pane)
-        for pane in ("left", "mid", "right")
+        for pane in ("full_range", "month", "day")
     }
 
 
@@ -193,13 +193,13 @@ def test_zoom_pan_reset_reuses_covered_window_and_tracks_shared_center(
 @pytest.mark.parametrize(
     "supersede", ["pan", "variable", "dataset", "reload", "selection"]
 )
-@pytest.mark.parametrize("pane", ["left", "right"])
+@pytest.mark.parametrize("pane", ["full_range", "day"])
 def test_in_flight_result_cannot_publish_after_supersession(
     setup_right, monkeypatch, supersede, pane
 ):
     """An obsolete read can finish on its thread without updating the pane."""
     _, data, state, _ = setup_right
-    reader_name = "get_timeseries_preview" if pane == "left" else "get_timeseries_window_data"
+    reader_name = "get_timeseries_preview" if pane == "full_range" else "get_timeseries_window_data"
     reader = getattr(data.client, reader_name)
     entered, release, finished = Event(), Event(), Event()
     calls = []
@@ -221,7 +221,7 @@ def test_in_flight_result_cannot_publish_after_supersession(
         windows = _windows(data, _Document())
         controller = windows[pane]
         left, _, right, *_ = build_timeseries_views(data, {}, state, windows=windows)
-        view = left if pane == "left" else right
+        view = left if pane == "full_range" else right
         try:
             _curves(view)
             await _until(entered.is_set)
@@ -244,7 +244,7 @@ def test_in_flight_result_cannot_publish_after_supersession(
             await _until(finished.is_set)
             if supersede == "pan":
                 await _until(lambda: controller.changed.revision == 1)
-                if pane == "left":
+                if pane == "full_range":
                     assert len(calls) == 1
                     assert calls[0]["start"] == pd.Timestamp("2024-01-01")
                 else:
@@ -496,7 +496,7 @@ def test_left_coverage_strip_handles_long_intervals(setup_right, monkeypatch, co
     state.update_site_data(0, pd.DatetimeIndex([start, end]))
     windows = _windows(data)
     traces = {(0, 0): (pd.DatetimeIndex([lo, hi]), np.array([12.0, 13.0]))}
-    monkeypatch.setattr(windows["left"], "request", lambda *_: (traces, "Sampled preview", ((lo, hi),)))
+    monkeypatch.setattr(windows["full_range"], "request", lambda *_: (traces, "Sampled preview", ((lo, hi),)))
     left, _, _, *_ = build_timeseries_views(data, {}, state, windows=windows)
     try:
         plot = hv.renderer("bokeh").get_plot(left)
@@ -556,12 +556,12 @@ def test_left_completes_preview_in_background_and_caches_reset(setup_right, monk
             assert not strip.visible
 
             reads = store.chunk_reads("temp")
-            revision = windows["left"].changed.revision
+            revision = windows["full_range"].changed.revision
             _pan(left, *ds.time.values[[16, 30]])
             await asyncio.sleep(0.12)
             assert plot.state.title.text == "temp over Time (1 site)"
             assert not strip.visible
-            assert windows["left"].changed.revision == revision
+            assert windows["full_range"].changed.revision == revision
             assert store.chunk_reads("temp") == reads
             _pan(left, *ds.time.values[[0, -1]])
             assert plot.state.title.text == "temp over Time (1 site)"
@@ -646,7 +646,7 @@ def test_left_background_overview_respects_cancellation_and_read_errors(setup_ri
             plot = hv.renderer("bokeh").get_plot(left)
             await _until(ready.is_set)
             assert "Sampled preview" in plot.state.title.text
-            controller = windows["left"]
+            controller = windows["full_range"]
             if interrupt == "reload":
                 controller.close()
                 data.client.clear_cache()

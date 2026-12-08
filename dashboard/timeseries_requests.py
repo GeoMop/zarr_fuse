@@ -106,7 +106,7 @@ def _add_overview_run(runs: dict[int, _OverviewRun], incoming: _OverviewRun, edg
 class TimeseriesWindow:
     """Reuse loaded data and coalesce requests while a read is in flight."""
 
-    def __init__(self, doc, data, *, pane: str = "right") -> None:
+    def __init__(self, doc, data, *, pane: str = "day") -> None:
         self.doc = doc
         self.data = data
         self.context = (data.view_name, data.group_path, data.display_variable)
@@ -127,7 +127,7 @@ class TimeseriesWindow:
         self._active: tuple[_Request, Event, asyncio.Task] | None = None
 
     def watch_selection(self, selection_state) -> streams.Params:
-        """Create the right-only watcher that must be released when the pane retires."""
+        """Create the selection watcher that must be released when the pane retires."""
         self._selection = streams.Params(selection_state, parameters=["version"])
         return self._selection
 
@@ -139,7 +139,7 @@ class TimeseriesWindow:
         )
 
     def _matches(self, saved: _Request, wanted: _Request) -> bool:
-        return saved == wanted if self.pane == "left" else saved.covers(wanted)
+        return saved == wanted if self.pane == "full_range" else saved.covers(wanted)
 
     def _covered(self, request: _Request) -> WindowResult | None:
         if self._loaded is None:
@@ -191,7 +191,7 @@ class TimeseriesWindow:
         previous = {}
         coverage = ()
         status = self._error or "Loading window…"
-        if self.pane == "left" and self._loaded is not None:
+        if self.pane == "full_range" and self._loaded is not None:
             _, (previous, previous_status, coverage) = self._loaded
             if previous and previous_status:
                 status = f"{previous_status} · {status}"
@@ -276,9 +276,9 @@ class TimeseriesWindow:
         status = ""
         coverage = ()
         preview = None
-        year = self.pane == "left"
+        is_full_range = self.pane == "full_range"
         with profiling.measure(f"{self._operation_name}.read", mode="operation"):
-            if year:
+            if is_full_range:
                 parts_by_site, status, coverage, preview = self.client.get_timeseries_preview(
                     view,
                     group,
@@ -291,7 +291,7 @@ class TimeseriesWindow:
             for site in request.sites:
                 if stop.is_set():
                     break
-                if year:
+                if is_full_range:
                     parts = parts_by_site.get(site.entity, ())
                 else:
                     parts = (
@@ -462,5 +462,5 @@ def make_timeseries_windows(doc, data) -> dict[str, TimeseriesWindow]:
     """Create the three independent pane controllers for one dashboard context."""
     return {
         pane: TimeseriesWindow(doc, data, pane=pane)
-        for pane in ("left", "mid", "right")
+        for pane in ("full_range", "month", "day")
     }

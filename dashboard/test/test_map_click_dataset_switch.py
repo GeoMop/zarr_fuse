@@ -181,7 +181,7 @@ def _build_dashboard(monkeypatch) -> dict[str, object]:
         data, map_state, selection_state=None, render_spinner=None, **kwargs
     ):
         captured["map_click_client"] = kwargs["map_click_client"]
-        captured["right_window"] = kwargs["windows"]["right"]
+        captured["right_window"] = kwargs["windows"]["day"]
 
         def fake_on_map_tap(x, y, loading=None, doc=None):
             tap_calls.append((x, y))

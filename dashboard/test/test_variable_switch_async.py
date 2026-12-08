@@ -255,7 +255,7 @@ def _build_dashboard(monkeypatch, fetch, *, real_map_clicks: bool = False, metad
     def fake_build_timeseries_views(*args, **kwargs):
         captured["refresh_count"] += 1
         captured["refresh_metadata"] = kwargs.get("variable_metadata")
-        captured["right_window"] = kwargs["windows"]["right"]
+        captured["right_window"] = kwargs["windows"]["day"]
         if real_map_clicks:
             left, mid, right, on_map_tap = multi_time_views.build_timeseries_views(
                 *args, **kwargs

@@ -279,19 +279,19 @@ def build_timeseries_views(
             start = max_t - span
         return (start, end)
 
-    mid_span = pd.Timedelta(days=middle_window_days)
-    right_span = pd.Timedelta(hours=right_window_hours)
+    month_span = pd.Timedelta(days=middle_window_days)
+    day_span = pd.Timedelta(hours=right_window_hours)
 
     _center_time = None
     center_stream = streams.Stream.define("Center", center=None)()
 
-    left_tap = streams.Tap()
-    mid_tap = streams.Tap()
-    right_tap = streams.Tap()
+    full_range_tap = streams.Tap()
+    month_tap = streams.Tap()
+    day_tap = streams.Tap()
 
-    left_range_x = streams.RangeX()
-    mid_range_x = streams.RangeX()
-    right_range_x = streams.RangeX()
+    full_range_x_stream = streams.RangeX()
+    month_x_stream = streams.RangeX()
+    day_x_stream = streams.RangeX()
 
     def update_center_from_tap(event):
         if event.new is not None:
@@ -328,32 +328,34 @@ def build_timeseries_views(
                 plot.state.x_range.max_interval = max_interval_ms
         return _hook
 
-    left_tap.param.watch(update_center_from_tap, ["x"])
-    mid_tap.param.watch(update_center_from_tap, ["x"])
-    right_tap.param.watch(update_center_from_tap, ["x"])
+    full_range_tap.param.watch(update_center_from_tap, ["x"])
+    month_tap.param.watch(update_center_from_tap, ["x"])
+    day_tap.param.watch(update_center_from_tap, ["x"])
 
     ranges = {}
 
-    def plot_viewport(view, times, center, x_range):
-        full = (times.min(), times.max())
-        span = mid_span if view == "mid" else right_span
-        home = full if view == "left" else clamp_range(center, span, times)
-        reported = _visible_time_range(x_range, full)
-        anchor = (center, home)
-        previous_anchor, previous_report, visible = ranges.get(view, (None, None, home))
+    def plot_viewport(pane, times, center, x_range):
+        full_time_bounds = (times.min(), times.max())
+        span = month_span if pane == "month" else day_span
+        reset_time_bounds = (
+            full_time_bounds if pane == "full_range" else clamp_range(center, span, times)
+        )
+        reported = _visible_time_range(x_range, full_time_bounds)
+        anchor = (center, reset_time_bounds)
+        previous_anchor, previous_report, visible_time_bounds = ranges.get(pane, (None, None, reset_time_bounds))
         if anchor != previous_anchor:
-            visible = home
+            visible_time_bounds = reset_time_bounds
         elif (
             reported is not None
             and reported != previous_report
             and any(
                 abs(new - old) > pd.Timedelta(milliseconds=1)
-                for new, old in zip(reported, visible)
+                for new, old in zip(reported, visible_time_bounds)
             )
         ):
-            visible = reported
-        ranges[view] = (anchor, reported, visible)
-        return visible, home, full
+            visible_time_bounds = reported
+        ranges[pane] = (anchor, reported, visible_time_bounds)
+        return visible_time_bounds, reset_time_bounds, full_time_bounds
 
     def selected_sites():
         sites = {site["entity_index"]: site for site in selection_state.sites}
@@ -445,11 +447,11 @@ def build_timeseries_views(
             curves.append(hv.Curve(empty, time_dim, y_axis_label))
         return hv.Overlay(curves + markers), ylim
 
-    def _coverage_strip(intervals, viewport):
+    def _coverage_strip(intervals, visible_time_bounds):
         """Build a separate coverage row that shares the plot's time scale."""
         ticks = []
         if intervals:
-            start, end = viewport
+            start, end = visible_time_bounds
             duration = end - start
             for lo, hi in intervals:
                 lo, hi = max(lo, start), min(hi, end)
@@ -479,11 +481,11 @@ def build_timeseries_views(
 
         return update
 
-    def create_timeseries_view(center=None, view="left", x_range=None):
+    def create_timeseries_view(center=None, pane="full_range", x_range=None):
         nonlocal _center_time
         with profiling.measure("create_timeseries_view"):
             profiling.count("plot.redraws")
-            controller = windows[view]
+            controller = windows[pane]
             times = (
                 next(
                     (site["times"] for site in selection_state.sites if len(site["times"])),
@@ -500,34 +502,37 @@ def build_timeseries_views(
                     {},
                     {},
                 )
-                return empty.opts(hooks=[_coverage_strip((), None)]) if view == "left" else empty
+                return empty.opts(hooks=[_coverage_strip((), None)]) if pane == "full_range" else empty
             if center is not None:
                 _center_time = center
             elif _center_time is None:
                 _center_time = times.min() + 0.95 * (times.max() - times.min())
-            viewport, home, full = plot_viewport(view, times, _center_time, x_range)
+            visible_time_bounds, reset_time_bounds, full_time_bounds = plot_viewport(
+                pane, times, _center_time, x_range
+            )
             sites, requests = selected_sites()
-            # The year scan keeps the same bounds while the visible plot range changes.
+            read_bounds = full_time_bounds if pane == "full_range" else visible_time_bounds
             traces, status, coverage = controller.request(
-                full if view == "left" else viewport,
+                read_bounds,
                 requests,
                 time_dim,
                 fields_config.get("vertical"),
             )
-            with profiling.measure(f"timeseries.{view}_window.plot"):
+            with profiling.measure(f"timeseries.{pane}_window.plot"):
                 overlay, ylim = build_curves(
-                    viewport,
+                    visible_time_bounds,
                     requests,
                     sites,
                     traces,
-                    reduce_dense=view in ("mid", "left"),
+                    reduce_dense=pane in ("month", "full_range"),
                 )
             overlay = overlay * hv.VLine(_center_time).opts(color="red", line_width=2)
-            span = {"mid": mid_span, "right": right_span}.get(view)
+            span = {"month": month_span, "day": day_span}.get(pane)
             max_interval_ms = int(span.total_seconds() * 1000) if span is not None else None
             hooks = [
                 _make_xrange_hook(
-                    viewport, bounds=full, max_interval_ms=max_interval_ms, reset=home
+                    visible_time_bounds, bounds=full_time_bounds,
+                    max_interval_ms=max_interval_ms, reset=reset_time_bounds,
                 )
             ]
             if ylim:
@@ -543,8 +548,8 @@ def build_timeseries_views(
                         axis.minor_tick_line_alpha = 0
 
             hooks.append(_apply_axis_theme)
-            if view == "left":
-                hooks.append(_coverage_strip(coverage, viewport))
+            if pane == "full_range":
+                hooks.append(_coverage_strip(coverage, visible_time_bounds))
             n_sites = len(sites)
             site_label = "1 site" if n_sites == 1 else f"{n_sites} sites"
             title = f"{metric_label} over Time ({site_label})" + (f" · {status}" if status else "")
@@ -558,24 +563,24 @@ def build_timeseries_views(
             hooks=hooks,
         )
 
-    def make_view(view, tap, ranges_x):
-        controller = windows[view]
+    def make_view(pane, tap, x_range_stream):
+        controller = windows[pane]
         return hv.DynamicMap(
             lambda center=None, x_range=None, **_: create_timeseries_view(
-                center, view, x_range
+                center, pane, x_range
             ),
             streams=[
                 controller.watch_selection(selection_state),
                 tap,
                 center_stream,
-                ranges_x,
+                x_range_stream,
                 controller.changed,
             ],
         )
 
-    line_left = make_view("left", left_tap, left_range_x)
-    line_mid = make_view("mid", mid_tap, mid_range_x)
-    line_right = make_view("right", right_tap, right_range_x)
+    line_full_range = make_view("full_range", full_range_tap, full_range_x_stream)
+    line_month = make_view("month", month_tap, month_x_stream)
+    line_day = make_view("day", day_tap, day_x_stream)
 
     def _apply_registered_site(entity_index, payload):
         """Apply one fetched payload to the registered selection row."""
@@ -784,4 +789,4 @@ def build_timeseries_views(
 
         return int(targets[0]["entity_index"]) if targets else None
 
-    return line_left, line_mid, line_right, on_map_tap
+    return line_full_range, line_month, line_day, on_map_tap
