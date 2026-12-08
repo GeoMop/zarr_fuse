@@ -31,6 +31,12 @@ helm upgrade "$RELEASE" "$CHART" \
 
 The dashboard is served at `https://zarr-fuse-<release>.dyn.cloud.e-infra.cz`.
 
+## Year-scale time-series plots
+
+The year pane reads directly from the configured Zarr source. The usual source settings and
+credentials are sufficient. Existing installations can remove the old overview-specific
+environment setting and volume entries from their release values during the next upgrade.
+
 ## Values
 
 | Key | Default | Purpose |

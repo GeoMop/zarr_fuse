@@ -272,42 +272,28 @@ def _summary_lines(lines: list[str], event: str) -> list[str]:
     return [line for line in lines if line.startswith(f"event={event} ")]
 
 
-@pytest.mark.parametrize(
-    ("method", "args", "cache", "key", "counter"),
-    [
-        ("get_map_data", (), "_map_data_cache", "demo:/:temp:0:0", "map.cache_hit"),
-        (
-            "get_timeseries_data", (50.0, 14.0), "_timeseries_cache",
-            "demo:/:temp:50.00000000:14.00000000:None", "timeseries.cache_hit",
-        ),
-    ],
-)
-def test_data_fetch_summary(
-    perf_log: list[str], method: str, args: tuple[float, ...],
-    cache: str, key: str, counter: str,
-) -> None:
-    """Standalone data fetches emit a summary and nested fetches reuse their caller's."""
+def test_map_fetch_summary(perf_log: list[str]) -> None:
+    """A map fetch emits a summary or contributes its stage and counter to the caller."""
     from dashboard.data import LocalClient
 
     client = LocalClient(Path("views.yaml"))
     cached = {"status": "success"}
-    getattr(client, cache)[key] = cached
-    fetch = getattr(client, method)
+    client._map_data_cache["demo:/:temp:0:0"] = cached
 
-    assert fetch("demo", "/", *args, variable="temp") is cached
+    assert client.get_map_data("demo", "/", variable="temp") is cached
     headers = _summary_lines(perf_log, "op.summary")
-    assert len(headers) == 1 and f"operation={method} " in headers[0]
+    assert len(headers) == 1 and "operation=get_map_data " in headers[0]
     counters = _summary_lines(perf_log, "op.counters")
-    assert len(counters) == 1 and f"{counter}=1" in counters[0]
+    assert len(counters) == 1 and "map.cache_hit=1" in counters[0]
     assert _summary_lines(perf_log, "op.stage") == []
 
     perf_log.clear()
     with profiling.measure("caller", mode="operation"):
-        assert fetch("demo", "/", *args, variable="temp") is cached
+        assert client.get_map_data("demo", "/", variable="temp") is cached
     headers = _summary_lines(perf_log, "op.summary")
     assert len(headers) == 1 and "operation=caller " in headers[0]
-    assert f" stage={method} " in _summary_lines(perf_log, "op.stage")[0]
-    assert f"{counter}=1" in _summary_lines(perf_log, "op.counters")[0]
+    assert " stage=get_map_data " in _summary_lines(perf_log, "op.stage")[0]
+    assert "map.cache_hit=1" in _summary_lines(perf_log, "op.counters")[0]
 
 
 def test_orientation_summary_includes_table_rebuild(perf_log: list[str]) -> None:
@@ -315,7 +301,7 @@ def test_orientation_summary_includes_table_rebuild(perf_log: list[str]) -> None
     from dashboard.plot_selection import SelectionState, build_plot_selection_panel
 
     state = SelectionState()
-    state.add_site(0, "BH-1", [0.0], [[1]], ["2020-01-01"])
+    state.add_site(entity_index=0, site_id="BH-1", depths=[0.0], times=["2020-01-01"])
     panel, state = build_plot_selection_panel(state=state)
     control_bar, _table = panel
     row_select, _col_select, _var_selector = control_bar
@@ -409,7 +395,7 @@ def test_fill_site_measures_synchronous_watchers(perf_log: list[str]) -> None:
 
     state.param.watch(watch, ["layout_version", "version"])
     with profiling.measure("borehole.select", mode="operation"):
-        assert state.fill_site(1, [[1]], ["2020-01-01"], [0.0])
+        assert state.fill_site(entity_index=1, times=["2020-01-01"], depths=[0.0])
 
     for stage in ("fill_site.layout_notify", "fill_site.version_notify"):
         line = _line_for(perf_log, stage)

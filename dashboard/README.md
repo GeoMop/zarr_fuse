@@ -56,6 +56,28 @@ DASHBOARD_PROFILE=0
 
 Default server values are `SERVE_BIND=0.0.0.0` and `SERVE_PORT=5006`. The default tile settings are `TILE_BUCKET=app-databuk-test-service`, `TILE_PREFIX=test_tiles/`, and a system temporary directory for `ZF_CACHE_DIR`.
 
+### Full-range time series
+
+The Full Range pane reads the same Zarr source as the month and day panes. It uses the selected boreholes,
+depths and full time range to estimate the number and decoded size of measurement chunks.
+The initial read has a budget of 24 measurement chunks and 16 MiB of decoded measurement data.
+
+When the estimate fits that budget, the pane reads all selected measurements in the interval.
+Longer histories start with a **Sampled preview** of roughly 20% of their time blocks,
+subject to the read budget. The preview spreads those blocks across the interval. The backend
+reads the remaining time blocks one by one and updates both the chart and its **Loaded periods**
+strip after each block. When all the blocks have been read, the preview label and strip disappear.
+The overview keeps the first, last, lowest, and highest readings in each time bin and preserves
+breaks for missing values.
+
+Zooming and panning the Full Range pane redraw the available overview points while the background scan
+continues. Use the day pane for exact measurements. At dense scales the plot can reduce the points
+sent to the browser.
+
+**Reload Data** refreshes the source snapshot and clears the remembered windows. The year pane
+uses the updated time axis as soon as the dashboard reloads.
+
+
 ### Performance profiling and debug logging
 
 The dashboard includes optional, lightweight instrumentation to investigate performance without enabling verbose diagnostic output during normal use.

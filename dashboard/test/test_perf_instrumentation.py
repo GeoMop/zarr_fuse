@@ -83,13 +83,11 @@ def _run_fill(monkeypatch: pytest.MonkeyPatch, profiling_on: bool) -> dict[str, 
     with profiling.measure("borehole.select", mode="operation"):
         first = state.fill_site(
             entity_index=7,
-            series=[[1.0, 2.0], [3.0, 4.0]],
             times=pd.to_datetime(["2020-01-01", "2020-01-02"]),
             depths=[0.0, 1.0],
         )
         second = state.fill_site(
             entity_index=7,
-            series=[[1.0, 2.0], [3.0, 4.0]],
             times=pd.to_datetime(["2020-01-01", "2020-01-02"]),
             depths=[0.0, 1.0],
         )
@@ -115,7 +113,6 @@ class TestFillSiteNotifyStages:
         with profiling.measure("borehole.select", mode="operation"):
             ok = state.fill_site(
                 entity_index=7,
-                series=[[1.0, 2.0]],
                 times=pd.to_datetime(["2020-01-01", "2020-01-02"]),
                 depths=[0.0, 1.0],
             )
@@ -130,14 +127,12 @@ class TestFillSiteNotifyStages:
         state.register_site(entity_index=7, site_id="BH-7")
         state.fill_site(
             entity_index=7,
-            series=[[1.0, 2.0]],
             times=pd.to_datetime(["2020-01-01", "2020-01-02"]),
             depths=[0.0, 1.0],
         )
         with profiling.measure("borehole.select", mode="operation"):
             state.fill_site(
                 entity_index=7,
-                series=[[1.0, 2.0]],
                 times=pd.to_datetime(["2020-01-01", "2020-01-02"]),
                 depths=[0.0, 1.0],
             )
@@ -151,7 +146,6 @@ class TestFillSiteNotifyStages:
         with profiling.measure("borehole.select", mode="operation"):
             ok = state.fill_site(
                 entity_index=99,
-                series=[[1.0]],
                 times=pd.to_datetime(["2020-01-01"]),
                 depths=[0.0],
             )
@@ -165,7 +159,6 @@ class TestFillSiteNotifyStages:
         state.register_site(entity_index=7, site_id="BH-7")
         state.fill_site(
             entity_index=7,
-            series=[[1.0, 2.0]],
             times=pd.to_datetime(["2020-01-01", "2020-01-02"]),
             depths=[0.0, 1.0],
         )
@@ -204,7 +197,7 @@ class TestBoreholeSelectPipeline:
             def get_variable_metadata(self, view_name: str, group_path: str, variable: str):
                 return {"unit": "degC"}
 
-            def get_timeseries_data(
+            def get_timeseries_site_metadata(
                 self,
                 view_name: str,
                 group_path: str,
@@ -218,7 +211,6 @@ class TestBoreholeSelectPipeline:
                     "status": "ok",
                     "times": ["2020-01-01", "2020-01-02", "2020-01-03"],
                     "depths": [0.0, 1.0],
-                    "series": [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
                     "borehole_index": int(entity_index or 0),
                     "borehole_name": "BH-7",
                 }
@@ -242,7 +234,7 @@ class TestBoreholeSelectPipeline:
 
     def test_map_tap_records_pipeline_stages(self, perf_log: list[str]) -> None:
         data, _map_state, state, views = self._build_views()
-        _left, _mid, _right, on_map_tap, _fetch_site = views
+        _left, _mid, _right, on_map_tap = views
 
         # ``pn.state.curdoc`` is None in tests, so the deferred fetch runs
         # synchronously inside this call.
@@ -272,23 +264,20 @@ class TestBoreholeSelectPipeline:
         """
         monkeypatch.setattr(profiling, "_ENABLED", False)
         _data, _map_state, state, views = self._build_views()
-        line_left, _mid, _right, on_map_tap, _fetch_site = views
+        line_left, _mid, _right, on_map_tap = views
 
-        stream = next(s for s in line_left.streams if hasattr(s, "borehole_index"))
-        events: list[dict] = []
-        stream.add_subscriber(lambda **kwargs: events.append(kwargs))
+        assert not any(hasattr(stream, "borehole_index") for stream in line_left.streams)
         version_before = state.version
 
         selected = on_map_tap(x=11.0, y=47.0)
 
         assert selected == 7
         assert state.version > version_before, "version subscription drives the refresh"
-        assert events == [], f"borehole_stream fired redundantly: {events}"
 
     def test_map_tap_without_profiling_still_selects(self, monkeypatch) -> None:
         monkeypatch.setattr(profiling, "_ENABLED", False)
         _data, _map_state, state, views = self._build_views()
-        _left, _mid, _right, on_map_tap, _fetch_site = views
+        _left, _mid, _right, on_map_tap = views
 
         selected = on_map_tap(x=11.0, y=47.0)
 
