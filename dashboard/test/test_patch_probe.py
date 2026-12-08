@@ -11,7 +11,7 @@ import logging
 import pytest
 from bokeh.protocol.message import Message
 
-from dashboard import patch_probe, profiling
+from dashboard import patch_probe, perf_summary, profiling
 
 _ORIGINAL_MESSAGE_SEND = Message.send
 
@@ -28,9 +28,9 @@ def perf_log(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     handler = _CapturingHandler()
     handler.setLevel(logging.DEBUG)
-    profiling.logger.addHandler(handler)
+    perf_summary.logger.addHandler(handler)
     yield captured
-    profiling.logger.removeHandler(handler)
+    perf_summary.logger.removeHandler(handler)
 
 
 @pytest.fixture(autouse=True)

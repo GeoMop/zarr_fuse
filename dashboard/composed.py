@@ -2,7 +2,7 @@ import asyncio
 import html
 import logging
 import traceback
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from functools import partial
 
 import holoviews as hv
@@ -10,6 +10,7 @@ import panel as pn
 from bokeh.util.serialization import make_globally_unique_id
 from holoviews import streams
 
+from dashboard import profiling
 from dashboard.config import (
     find_view_file,
     get_default_endpoint_name,
@@ -27,13 +28,11 @@ from dashboard.multi_time_views import (
     fetch_default_site_figure,
     fetch_registered_site_payload,
 )
-from dashboard.perf_summary import measure_operation, stage
 from dashboard.plot_selection import (
     SelectionState,
     build_plot_selection_panel,
     resolve_available_dimensions,
 )
-from dashboard.profiling import log_message, operation, session, time_stage
 from dashboard.sidebar import _flatten_nodes, build_sidebar
 from dashboard.timeseries_requests import TimeseriesWindow, make_timeseries_windows
 
@@ -123,10 +122,9 @@ def _placeholder_root(sizing_mode: str, label: str) -> pn.Column:
 def _set_root(root: pn.Column, content: object, label: str = "") -> None:
     """Replace a skeleton root's spinner with its real content.
 
-    ``label`` names the pane in the ``pane.attach`` stage record so the model
-    construction cost of each window can be attributed separately.
+    ``label`` identifies the window in standalone ``pane.attach`` records.
     """
-    with time_stage("pane.attach", pane=label):
+    with profiling.measure("pane.attach", mode="standalone", pane=label):
         root.objects = [content]
 
 
@@ -158,17 +156,26 @@ def _line_pane(content: object) -> pn.pane.HoloViews:
     return pn.pane.HoloViews(content, sizing_mode="stretch_both", linked_axes=False)
 
 
-def build_dashboard():
+def build_dashboard() -> pn.Template:
+    """Build the dashboard shell and schedule population of the initial panes."""
     session_ctx = pn.state.curdoc.session_context if pn.state.curdoc and pn.state.curdoc.session_context else None
     session_id = session_ctx.id if session_ctx else "no-session"
-    # Manual scopes (no re-indentation of the whole body): every timer created
-    # below inherits the session and operation tags.
-    _session_scope = session(session_id)
-    _session_scope.__enter__()
-    _load_op = operation("dashboard.initial_load", session=session_id)
-    _load_scope = _load_op.activate()
-    _load_scope.__enter__()
-    _build_stage = time_stage("build_dashboard")
+    load_op = profiling.operation("dashboard.initial_load", session=session_id)
+    try:
+        template, populate = load_op.wrap(_build_dashboard)(session_id, load_op)
+        pn.state.onload(load_op.wrap(populate))
+    except BaseException:
+        load_op.finish(status="error")
+        raise
+    profiling.log_message(f"[session] build_dashboard ready session_id={session_id}")
+    return template
+
+
+@profiling.timed("build_dashboard")
+def _build_dashboard(
+    session_id: str, load_op: profiling.Operation,
+) -> tuple[pn.Template, Callable[[], Awaitable[None]]]:
+    """Create the shell and return the callback that fills its panes."""
     print(f"[session] build_dashboard started session_id={session_id}", flush=True)
 
     windows: dict[str, TimeseriesWindow] = {}
@@ -187,15 +194,15 @@ def build_dashboard():
             population_task.cancel()
         if variable_switch_task is not None:
             variable_switch_task.cancel()
-        # Idempotent: finishes an initial_load left open by a failed build.
-        _load_op.finish(status="error")
+        # Finish startup if the session closes before population does.
+        load_op.finish(status="error")
         sid = session_context.id if session_context is not None else session_id
         print(f"[session] session destroyed session_id={sid}", flush=True)
 
     pn.state.on_session_destroyed(_on_session_destroyed)
 
     views_path = find_view_file()
-    log_message(f"Using views config: {views_path}")
+    profiling.log_message(f"Using views config: {views_path}")
 
     configured_default = get_default_endpoint_name(views_path)
     views = load_views(views_path)
@@ -376,8 +383,8 @@ def build_dashboard():
 
     def _populate_variable_selector(view_name: str, group_path: str):
         try:
-            log_message(f"[variables] Loading for view={view_name}, group={group_path}")
-            with time_stage("get_variables", view=view_name, group=group_path):
+            profiling.log_message(f"[variables] Loading for view={view_name}, group={group_path}")
+            with profiling.measure("get_variables", mode="standalone", view=view_name, group=group_path):
                 variables = data.client.get_variables(view_name, group_path)
             if variables:
                 view_cfg = load_view_config(views_path, view_name)
@@ -408,9 +415,16 @@ def build_dashboard():
         display_label = label or var_name
         entity_indices = [int(site["entity_index"]) for site in selection_state.sites]
         target_doc = pn.state.curdoc
-        switch_op = operation("data.reload" if reload else "variable.switch", variable=var_name)
+        operation_name = "data.reload" if reload else "variable.switch"
+        switch_op = profiling.operation(
+            operation_name,
+            view=request_view,
+            group=request_group,
+            variable=var_name,
+            session=session_id,
+        )
 
-        log_message(f"[variables] Changing from {data.display_variable} to {var_name}")
+        profiling.log_message(f"[variables] Changing from {data.display_variable} to {var_name}")
         data.display_variable = var_name
         variable_switch_active = True
         loading_indicator.visible = True
@@ -448,9 +462,11 @@ def build_dashboard():
                 ):
                     return
 
-                with measure_operation("variable.switch", variable=var_name):
+                with profiling.measure(
+                    operation_name, mode="operation", view=request_view, group=request_group, variable=var_name,
+                ):
                     results, metadata = get_results()
-                    with stage("selection.update"):
+                    with profiling.measure("selection.update"):
                         # Replacement plots render the batch when they are attached.
                         failed = selection_state.update_sites_data(results, notify_version=False)
                     refresh_views(rebuild_map=reload, variable_metadata=metadata)
@@ -537,7 +553,7 @@ def build_dashboard():
 
     def _refresh_sidebar_for_view(selected_view: str):
         nonlocal views, view, structure
-        with time_stage("_refresh_sidebar", view=selected_view):
+        with profiling.measure("_refresh_sidebar", mode="standalone", view=selected_view):
             views = data.client.get_views()
             view = views.get(selected_view) or data.client.get_view(selected_view)
             structure = data.client.get_structure(selected_view)
@@ -572,7 +588,7 @@ def build_dashboard():
         data.client.clear_cache()
         
         selection_state.clear()
-        with time_stage("_switch_view", view=selected_view):
+        with profiling.measure("_switch_view", mode="standalone", view=selected_view):
             _refresh_sidebar_for_view(selected_view)
             refresh_views()
 
@@ -610,7 +626,7 @@ def build_dashboard():
     bottom_right = _placeholder_root("stretch_both", "Loading day timeseries...")
 
     def refresh_views(rebuild_map: bool = True, *, variable_metadata: dict | None = None):
-        with time_stage("refresh_views", rebuild_map=rebuild_map):
+        with profiling.measure("refresh_views", mode="standalone", rebuild_map=rebuild_map):
             if rebuild_map:
                 new_map_view, new_map_state = build_map_view(data, tap_stream)
                 update_data_warnings(new_map_state)
@@ -649,10 +665,10 @@ def build_dashboard():
             _invalidate_requests()
             loading_indicator.visible = True
 
-            _switch_op = operation("view.switch", view=event.new)
+            _switch_op = profiling.operation("view.switch", view=event.new, session=session_id)
 
             def _run_switch():
-                with measure_operation("view.switch", view=event.new):
+                with profiling.measure("view.switch", mode="operation", view=event.new):
                     try:
                         _switch_view(event.new)
                     finally:
@@ -674,10 +690,10 @@ def build_dashboard():
             selection_state.clear()
             loading_indicator.visible = True
 
-            _switch_op = operation("group.switch", group=event.new)
+            _switch_op = profiling.operation("group.switch", group=event.new, session=session_id)
 
             def _run_refresh():
-                with measure_operation("group.switch", group=event.new):
+                with profiling.measure("group.switch", mode="operation", group=event.new):
                     try:
                         _populate_variable_selector(data.view_name, data.group_path)
                         refresh_views()
@@ -696,16 +712,13 @@ def build_dashboard():
         if not loading_indicator.visible:
             _select_variable(data.display_variable, _current_var_label, reload=True)
 
-    async def _populate() -> None:
+    async def _populate() -> str:
         """Read the initial group and populate each pane as its data becomes available."""
         nonlocal structure, store_selector, node_select, variable_selector
         nonlocal variable_metadata, node_hint, store_info, reload_button
         nonlocal selection_state, map_state
-        nonlocal population_task
 
-        population_task = asyncio.current_task()
-        with _load_op.activate():
-            populate_stage = time_stage("populate_dashboard")
+        with profiling.measure("populate_dashboard", mode="standalone"):
             status = "ok"
             controls = ()
 
@@ -716,10 +729,10 @@ def build_dashboard():
                 for root in roots:
                     _set_root_error(root, label, exc)
 
-            log_message(f"[populate] start session_id={session_id}")
+            profiling.log_message(f"[populate] start session_id={session_id}")
             try:
                 try:
-                    with time_stage("get_structure", view=view_name):
+                    with profiling.measure("get_structure", mode="standalone", view=view_name):
                         structure = await asyncio.to_thread(data.client.get_structure, view_name)
                     (
                         controller_content,
@@ -742,7 +755,7 @@ def build_dashboard():
                     controls = (store_selector, node_select, variable_selector, reload_button)
                     for control in controls:
                         control.disabled = True
-                    with time_stage("pane.attach", pane="controller"):
+                    with profiling.measure("pane.attach", mode="standalone", pane="controller"):
                         controller.objects = [*controller_content.objects, logs_link]
                         controller.styles = dict(controller_content.styles)
                 except Exception as exc:  # noqa: BLE001 - keep other panes available
@@ -754,7 +767,7 @@ def build_dashboard():
                         group_path=data.group_path,
                         schema_display=view.get("schema_display", {}),
                     )
-                    with time_stage("build_plot_selection_panel", view=view_name):
+                    with profiling.measure("build_plot_selection_panel", mode="standalone", view=view_name):
                         panel_table, selection_state = build_plot_selection_panel(
                             state=selection_state,
                             available_dims=available_dims,
@@ -780,7 +793,9 @@ def build_dashboard():
 
                 async def load_map(variable: str) -> dict | Exception:
                     try:
-                        with time_stage("get_map_data", view=initial_view, group=group_path, variable=variable):
+                        with profiling.measure(
+                            "get_map_data", mode="standalone", view=initial_view, group=group_path, variable=variable,
+                        ):
                             return await asyncio.to_thread(read_map, variable)
                     except Exception as exc:  # noqa: BLE001 - report only the selected variable's map failure
                         return exc
@@ -788,7 +803,7 @@ def build_dashboard():
                 async def load_metadata(variable: str) -> dict:
                     try:
                         # Metadata reads the schema file without touching the store client's caches.
-                        with time_stage("get_variable_metadata", view=initial_view, group=group_path):
+                        with profiling.measure("get_variable_metadata", mode="standalone", view=initial_view, group=group_path):
                             metadata = await asyncio.to_thread(
                                 client.get_variable_metadata, initial_view, group_path, variable,
                             )
@@ -803,7 +818,7 @@ def build_dashboard():
                 async with asyncio.TaskGroup() as tasks:
                     map_task = tasks.create_task(load_map(configured_var)) if configured_var else None
                     try:
-                        with time_stage("get_variables", view=initial_view, group=group_path):
+                        with profiling.measure("get_variables", mode="standalone", view=initial_view, group=group_path):
                             variables = await asyncio.to_thread(client.get_variables, initial_view, group_path)
                         _set_variable_options(variables, configured_var)
                     except Exception as exc:  # noqa: BLE001 - the configured variable can still be read
@@ -831,7 +846,7 @@ def build_dashboard():
 
                     if variable:
                         try:
-                            with time_stage("get_default_site", view=initial_view, group=group_path):
+                            with profiling.measure("get_default_site", mode="standalone", view=initial_view, group=group_path):
                                 initial_site = await asyncio.to_thread(
                                     fetch_default_site_figure, client, initial_view, group_path,
                                     variable, map_state, view.get("defaults", {}).get("default_site"),
@@ -875,18 +890,25 @@ def build_dashboard():
                     reload_button.on_click(on_reload)
                     for control in controls:
                         control.disabled = False
-            except asyncio.CancelledError:
-                status = "cancelled"
-                raise
             except Exception as exc:  # noqa: BLE001 - report unexpected population errors
                 report_failure("Population", exc)
                 rendering_status.object = f"⚠️ Render error: {str(exc)[:80]}"
                 rendering_status.visible = True
-            finally:
-                population_task = None
-                populate_stage.log(status=status)
-                _load_op.finish(status=status, view=view_name, group=data.group_path)
-                log_message(f"[populate] finished status={status} session_id={session_id}")
+            return status
+
+    async def _populate_and_finish() -> None:
+        nonlocal population_task
+        population_task = asyncio.current_task()
+        status = "error"
+        try:
+            status = await _populate()
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        finally:
+            population_task = None
+            load_op.finish(status=status, view=view_name, group=data.group_path)
+            profiling.log_message(f"[populate] finished status={status} session_id={session_id}")
 
     template = """
 {%% extends base %%}
@@ -1039,15 +1061,7 @@ myLayout.init();
     tmpl.add_panel("bottom_right", bottom_right)
     tmpl.add_panel("logs_modal", logs_modal)
 
-    _build_stage.log()
-    # The contextvars tokens belong to this frame, so the scopes are closed here;
-    # _populate() re-activates the operation itself and finishes it when done.
-    _session_scope.__exit__(None, None, None)
-    _load_scope.__exit__(None, None, None)
-
-    pn.state.onload(_populate)
-    log_message(f"[session] build_dashboard ready session_id={session_id}")
-    return tmpl
+    return tmpl, _populate_and_finish
 
 
 def _build_crash_page(tb: str) -> pn.Column:

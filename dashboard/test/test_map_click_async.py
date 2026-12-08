@@ -29,11 +29,11 @@ def perf_log(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     handler = _CapturingHandler()
     handler.setLevel(logging.DEBUG)
-    profiling.logger.addHandler(handler)
+    perf_summary.logger.addHandler(handler)
     try:
         yield captured
     finally:
-        profiling.logger.removeHandler(handler)
+        perf_summary.logger.removeHandler(handler)
 
 
 class _FakeClient:
@@ -383,9 +383,9 @@ def test_suspended_map_click_does_not_absorb_unrelated_activity(
 
         # The map-click coroutine is suspended in asyncio.to_thread().  This
         # activity must not land in the map-click operation's summary.
-        with perf_summary.stage("unrelated.stage"):
+        with profiling.measure("unrelated.stage"):
             pass
-        perf_summary.count("unrelated.count")
+        profiling.count("unrelated.count")
 
         gate.release.set()
         await _wait_for_callbacks(doc, 2)

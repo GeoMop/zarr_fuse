@@ -13,8 +13,7 @@ import pandas as pd
 from holoviews import streams
 
 from dashboard.data import OverviewPreview
-from dashboard.perf_summary import count, measure_operation
-from dashboard.profiling import operation
+from dashboard import profiling
 from dashboard.timeseries_sampling import Bounds, Trace, extrema_indices, join_timeseries_runs, merge_coverage
 
 logger = logging.getLogger(__name__)
@@ -177,8 +176,8 @@ class TimeseriesWindow:
                 if not active_covers:
                     stop.set()
             if covered is not None:
-                with measure_operation(f"{self._operation_name}.covered"):
-                    count(f"{self._operation_name}.coverage_hit")
+                with profiling.measure(f"{self._operation_name}.covered", mode="operation"):
+                    profiling.count(f"{self._operation_name}.coverage_hit")
                 if self.doc is not None and self._can_complete(request):
                     self._queue_overview(time_dim, depth_dim)
             elif not active_covers and self.doc is not None:
@@ -278,7 +277,7 @@ class TimeseriesWindow:
         coverage = ()
         preview = None
         year = self.pane == "left"
-        with measure_operation(f"{self._operation_name}.read"):
+        with profiling.measure(f"{self._operation_name}.read", mode="operation"):
             if year:
                 parts_by_site, status, coverage, preview = self.client.get_timeseries_preview(
                     view,
@@ -358,7 +357,7 @@ class TimeseriesWindow:
     ) -> None:
         updates = self._read_overview(request, time_dim, depth_dim, preview, self._overview_runs, stop)
         completed = False
-        with measure_operation(f"{self._operation_name}.overview"):
+        with profiling.measure(f"{self._operation_name}.overview", mode="operation"):
             try:
                 while self._is_current() and not stop.is_set():
                     result = await asyncio.to_thread(next, updates, None)
@@ -414,16 +413,15 @@ class TimeseriesWindow:
     async def _load(
         self, request: _Request, time_dim: str, depth_dim: str | None, stop: Event
     ) -> None:
-        op = operation(self._operation_name, sites=len(request.sites))
-        with op.activate():
-            try:
-                result, preview = await asyncio.to_thread(self._read, request, time_dim, depth_dim, stop)
-            except asyncio.CancelledError:
-                op.finish(status="cancelled")
-                return
-            except Exception:
-                logger.exception("Time-series window read failed")
-                result, preview = None, None
+        op = profiling.operation(self._operation_name, sites=len(request.sites))
+        try:
+            result, preview = await asyncio.to_thread(op.wrap(self._read), request, time_dim, depth_dim, stop)
+        except asyncio.CancelledError:
+            op.finish(status="cancelled")
+            return
+        except Exception:
+            logger.exception("Time-series window read failed")
+            result, preview = None, None
         if not self._is_current():
             op.finish(status="cancelled")
             return
@@ -449,9 +447,9 @@ class TimeseriesWindow:
                 self._loaded = request, result
                 self._preview = preview
                 self._overview_runs = {}
-            with measure_operation(f"{self._operation_name}.update"):
+            with profiling.measure(f"{self._operation_name}.update", mode="operation"):
                 if result is not None:
-                    count("timeseries.loaded_samples", sum(len(times) for times, _ in result[0].values()))
+                    profiling.count("timeseries.loaded_samples", sum(len(times) for times, _ in result[0].values()))
                 self.changed.event(revision=self.changed.revision + 1)
             if preview is not None and self._wanted == request and self._timeout is None:
                 self._queue_overview(time_dim, depth_dim)

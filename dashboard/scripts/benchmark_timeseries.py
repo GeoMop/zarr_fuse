@@ -13,9 +13,11 @@ Exact window repeats can use the payload cache. Preview repeats reuse metadata.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from statistics import median
+from time import perf_counter
 from types import SimpleNamespace
 from typing import Any
 
@@ -26,8 +28,7 @@ from zarr.storage import LocalStore, WrapperStore, ZipStore
 
 from dashboard.config import SchemaConfig, SchemaFieldsConfig
 from dashboard.data import YEAR_PREVIEW_MAX_GETS, LocalClient
-from dashboard.perf_summary import count, measure_operation
-from dashboard.profiling import profiling_enabled, time_stage
+from dashboard import profiling
 
 
 class CountingStore(WrapperStore):
@@ -82,11 +83,19 @@ def _window_bounds(
     return start, min(last, start + span)
 
 
+@contextmanager
+def _sample_stage(name: str) -> Iterator[Callable[[], float]]:
+    """Profile a stage and expose its elapsed milliseconds for the benchmark table."""
+    with profiling.measure(name, mode="standalone"):
+        start = perf_counter()
+        yield lambda: (perf_counter() - start) * 1000
+
+
 def _measure(
     ds: xr.Dataset, store: CountingStore, args: argparse.Namespace, window: str, hv: Any
 ) -> tuple[int, int, int, float, float, float, float, float]:
     store.reads.clear()
-    with time_stage("benchmark.server_ready") as ready:
+    with _sample_stage("benchmark.server_ready") as ready:
         index = ds.indexes[args.time]
         selected = _time_slice(index, window)
         times = index[selected]
@@ -96,24 +105,24 @@ def _measure(
         array = array.transpose(
             args.time, *(dim for dim in array.dims if dim != args.time)
         )
-        with time_stage("benchmark.materialize") as timer:
+        with _sample_stage("benchmark.materialize") as timer:
             values = array.values
-            read_ms = timer.elapsed() * 1000
+            read_ms = timer()
         if values.ndim == 1:
             values = values[:, None]
 
         array_path = "/".join(filter(None, (args.group, args.variable)))
         gets, size = store.chunk_reads(array_path)
-        count("measurement.gets", gets)
-        count("measurement.bytes", size)
-        with time_stage("benchmark.convert") as timer:
+        profiling.count("measurement.gets", gets)
+        profiling.count("measurement.bytes", size)
+        with _sample_stage("benchmark.convert") as timer:
             frames = [
                 pd.DataFrame({"time": times, "value": trace})
                 for trace in values.T
             ]
-            convert_ms = timer.elapsed() * 1000
+            convert_ms = timer()
 
-        with time_stage("benchmark.curves") as timer:
+        with _sample_stage("benchmark.curves") as timer:
             curves = [
                 hv.Curve(
                     frame,
@@ -124,12 +133,12 @@ def _measure(
                 for depth, frame in enumerate(frames)
             ]
             overlay = hv.Overlay(curves)
-            curve_ms = timer.elapsed() * 1000
+            curve_ms = timer()
 
-        with time_stage("benchmark.bokeh_model") as timer:
+        with _sample_stage("benchmark.bokeh_model") as timer:
             hv.renderer("bokeh").get_plot(overlay)
-            model_ms = timer.elapsed() * 1000
-        ready_ms = ready.elapsed() * 1000
+            model_ms = timer()
+        ready_ms = ready()
     return len(times), gets, size, read_ms, convert_ms, curve_ms, model_ms, ready_ms
 
 
@@ -195,10 +204,10 @@ def _compare_readers(
                 client = BenchmarkClient(store)
                 for cache, rows in results.items():
                     store.reads.clear()
-                    with measure_operation(
-                        "timeseries.compare", window=window, cache=cache
+                    with profiling.measure(
+                        "timeseries.compare", mode="operation", window=window, cache=cache
                     ):
-                        with time_stage("benchmark.reader_request") as timer:
+                        with _sample_stage("benchmark.reader_request") as timer:
                             request_end = (
                                 end + pd.Timedelta(1, unit="ns")
                                 if cache == "metadata-warm"
@@ -216,10 +225,10 @@ def _compare_readers(
                                     **timeseries_args, start=start, end=request_end
                                 )
                                 size = result.sizes[args.time]
-                            elapsed_ms = timer.elapsed() * 1000
+                            elapsed_ms = timer()
                         gets, read_bytes = store.chunk_reads(array_path)
-                        count("measurement.gets", gets)
-                        count("measurement.bytes", read_bytes)
+                        profiling.count("measurement.gets", gets)
+                        profiling.count("measurement.bytes", read_bytes)
                     rows.append((size, gets, read_bytes, elapsed_ms))
         for cache, rows in results.items():
             size, gets, read_bytes, elapsed_ms = map(median, zip(*rows))
@@ -243,7 +252,7 @@ def main() -> None:
     parser.add_argument("--preview-max-gets", type=int, default=YEAR_PREVIEW_MAX_GETS)
     args = parser.parse_args()
     args.group = args.group.strip("/")
-    if not profiling_enabled():
+    if not profiling.profiling_enabled():
         parser.error("set DASHBOARD_PROFILE=1 before running this benchmark")
     if args.repeats < 1:
         parser.error("--repeats must be positive")
@@ -279,9 +288,9 @@ def main() -> None:
         repeated = []
         for _ in range(args.repeats):
             with open_store() as store:
-                with time_stage("benchmark.dataset_open") as timer:
+                with _sample_stage("benchmark.dataset_open") as timer:
                     ds = xr.open_zarr(store, group=args.group, consolidated=False)
-                    open_times.append(timer.elapsed() * 1000)
+                    open_times.append(timer())
                 with ds:
                     index = ds.indexes[args.time]
                     if (
@@ -298,8 +307,8 @@ def main() -> None:
                             f"Time coordinate GETs and bytes at open: {store.chunk_reads(time_path)}"
                         )
                     for cache, samples in (("cold", first), ("warm", repeated)):
-                        with measure_operation(
-                            "timeseries.benchmark", window=window, cache=cache
+                        with profiling.measure(
+                            "timeseries.benchmark", mode="operation", window=window, cache=cache
                         ):
                             samples.append(_measure(ds, store, args, window, hv))
         for cache, samples in (("cold", first), ("warm", repeated)):

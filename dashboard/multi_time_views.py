@@ -10,9 +10,8 @@ import panel as pn
 from bokeh.models import FixedTicker, LinearAxis
 from holoviews import streams
 
+from dashboard import profiling
 from dashboard.config import _resolve_fields_for_group_raw
-from dashboard.perf_summary import Timer, count, measure_operation, stage
-from dashboard.profiling import operation, time_stage
 from dashboard.timeseries_sampling import Bounds, extrema_indices
 from dashboard.timeseries_requests import (
     SiteWindow,
@@ -35,6 +34,7 @@ class MapClickOperation:
         return self.active_generation is not None
 
 
+@profiling.timed("fill_registered_site", mode="stage")
 def fetch_registered_site_payload(
     client: Any,
     view_name: str | None,
@@ -48,9 +48,7 @@ def fetch_registered_site_payload(
     and request arguments; callers apply any returned payload on the document
     thread.
     """
-    timer = Timer("fill_registered_site")
     if not variable:
-        timer.stop()
         return None
     figure = client.get_timeseries_site_metadata(
         view_name,
@@ -61,16 +59,14 @@ def fetch_registered_site_payload(
         entity_index=int(entity_index),
     )
     if figure.get("status") == "error":
-        timer.stop()
-        count("fill_registered_site.error")
+        profiling.count("fill_registered_site.error")
         return None
 
     times = pd.to_datetime(figure.get("times", []))
     depths = np.array(figure.get("depths", []), dtype=float)
     resolved_index = int(figure.get("borehole_index", entity_index))
     if not len(depths):
-        timer.stop()
-        count("fill_registered_site.no_data")
+        profiling.count("fill_registered_site.no_data")
         return None
     if resolved_index != entity_index:
         logger.warning(
@@ -78,7 +74,6 @@ def fetch_registered_site_payload(
             resolved_index,
             entity_index,
         )
-    timer.stop()
     return {
         "resolved_index": resolved_index,
         "times": times,
@@ -169,6 +164,7 @@ def fetch_default_site_figure(
     )
 
 
+@profiling.timed("build_timeseries_views")
 def build_timeseries_views(
     data,
     map_state,
@@ -183,6 +179,7 @@ def build_timeseries_views(
     variable_metadata: dict | None = None,
     windows: dict[str, TimeseriesWindow] | None = None,
 ):
+    """Build the linked time-series views and their site-selection callbacks."""
     if map_click_client is None:
         map_click_client = lambda: data.client
     if map_click_state is None:
@@ -192,7 +189,6 @@ def build_timeseries_views(
     if windows is None:
         windows = make_timeseries_windows(pn.state.curdoc, data)
 
-    _build_stage = time_stage("build_timeseries_views")
     view_config = data.client.get_view(data.view_name)
     schema_display = view_config["schema_display"]
     schema_config = view_config["schema"]
@@ -222,7 +218,7 @@ def build_timeseries_views(
     def _apply_site_figure(fig: dict) -> int | None:
         """Apply a fetched time-series figure to the selection on the document thread."""
         if fig.get("status") == "error":
-            count("fetch_timeseries.error")
+            profiling.count("fetch_timeseries.error")
             return None
 
         times = pd.to_datetime(fig.get("times", []))
@@ -231,7 +227,7 @@ def build_timeseries_views(
         borehole_name = fig.get("borehole_name")
 
         site_id = borehole_name if borehole_name else f"{entity_label}_{entity_index}"
-        with stage("selection.update"):
+        with profiling.measure("selection.update"):
             exists = any(s["entity_index"] == entity_index for s in selection_state.sites)
             if exists:
                 # In-place refresh on a variable change: preserve identity, checked
@@ -244,7 +240,7 @@ def build_timeseries_views(
                         times=pd.to_datetime([]),
                         depths=np.array([]),
                     )
-                    count("fetch_timeseries.blank")
+                    profiling.count("fetch_timeseries.blank")
                     return None
                 selection_state.update_site_data(
                     entity_index,
@@ -300,7 +296,7 @@ def build_timeseries_views(
     def update_center_from_tap(event):
         if event.new is not None:
             nonlocal _center_time
-            with measure_operation("center.update"):
+            with profiling.measure("center.update", mode="operation"):
                 _center_time = pd.to_datetime(event.new)
                 if render_spinner is not None:
                     render_spinner.visible = True
@@ -415,7 +411,7 @@ def build_timeseries_views(
                         y_axis_label: visible_values[retained],
                     }
                 )
-                count("timeseries.rendered_samples", len(data_frame))
+                profiling.count("timeseries.rendered_samples", len(data_frame))
                 curves.append(
                     hv.Curve(data_frame, time_dim, y_axis_label, label=label).opts(
                         color=color
@@ -485,74 +481,73 @@ def build_timeseries_views(
 
     def create_timeseries_view(center=None, view="left", x_range=None):
         nonlocal _center_time
-        timer = Timer("create_timeseries_view")
-        count("plot.redraws")
-        controller = windows[view]
-        times = (
-            next(
-                (site["times"] for site in selection_state.sites if len(site["times"])),
-                None,
+        with profiling.measure("create_timeseries_view"):
+            profiling.count("plot.redraws")
+            controller = windows[view]
+            times = (
+                next(
+                    (site["times"] for site in selection_state.sites if len(site["times"])),
+                    None,
+                )
+                if selection_state is not None
+                else None
             )
-            if selection_state is not None
-            else None
-        )
-        if times is None:
-            controller.clear_selection()
-            empty, _ = build_curves(
-                (pd.Timestamp(0), pd.Timestamp(0)),
-                (),
-                {},
-                {},
-            )
-            return empty.opts(hooks=[_coverage_strip((), None)]) if view == "left" else empty
-        if center is not None:
-            _center_time = center
-        elif _center_time is None:
-            _center_time = times.min() + 0.95 * (times.max() - times.min())
-        viewport, home, full = plot_viewport(view, times, _center_time, x_range)
-        sites, requests = selected_sites()
-        # The year scan keeps the same bounds while the visible plot range changes.
-        traces, status, coverage = controller.request(
-            full if view == "left" else viewport,
-            requests,
-            time_dim,
-            fields_config.get("vertical"),
-        )
-        with stage(f"timeseries.{view}_window.plot"):
-            overlay, ylim = build_curves(
-                viewport,
+            if times is None:
+                controller.clear_selection()
+                empty, _ = build_curves(
+                    (pd.Timestamp(0), pd.Timestamp(0)),
+                    (),
+                    {},
+                    {},
+                )
+                return empty.opts(hooks=[_coverage_strip((), None)]) if view == "left" else empty
+            if center is not None:
+                _center_time = center
+            elif _center_time is None:
+                _center_time = times.min() + 0.95 * (times.max() - times.min())
+            viewport, home, full = plot_viewport(view, times, _center_time, x_range)
+            sites, requests = selected_sites()
+            # The year scan keeps the same bounds while the visible plot range changes.
+            traces, status, coverage = controller.request(
+                full if view == "left" else viewport,
                 requests,
-                sites,
-                traces,
-                reduce_dense=view in ("mid", "left"),
+                time_dim,
+                fields_config.get("vertical"),
             )
-        overlay = overlay * hv.VLine(_center_time).opts(color="red", line_width=2)
-        span = {"mid": mid_span, "right": right_span}.get(view)
-        max_interval_ms = int(span.total_seconds() * 1000) if span is not None else None
-        hooks = [
-            _make_xrange_hook(
-                viewport, bounds=full, max_interval_ms=max_interval_ms, reset=home
-            )
-        ]
-        if ylim:
-            hooks.append(_make_yrange_hook(ylim))
+            with profiling.measure(f"timeseries.{view}_window.plot"):
+                overlay, ylim = build_curves(
+                    viewport,
+                    requests,
+                    sites,
+                    traces,
+                    reduce_dense=view in ("mid", "left"),
+                )
+            overlay = overlay * hv.VLine(_center_time).opts(color="red", line_width=2)
+            span = {"mid": mid_span, "right": right_span}.get(view)
+            max_interval_ms = int(span.total_seconds() * 1000) if span is not None else None
+            hooks = [
+                _make_xrange_hook(
+                    viewport, bounds=full, max_interval_ms=max_interval_ms, reset=home
+                )
+            ]
+            if ylim:
+                hooks.append(_make_yrange_hook(ylim))
 
-        def _apply_axis_theme(plot, element):
-            for axis in plot.state.axis:
-                if axis.name != "year_coverage":
-                    axis.major_label_text_color = "#000000"
-                    axis.axis_label_text_color = "#000000"
-                    axis.axis_line_alpha = 0
-                    axis.major_tick_line_alpha = 0
-                    axis.minor_tick_line_alpha = 0
+            def _apply_axis_theme(plot, element):
+                for axis in plot.state.axis:
+                    if axis.name != "year_coverage":
+                        axis.major_label_text_color = "#000000"
+                        axis.axis_label_text_color = "#000000"
+                        axis.axis_line_alpha = 0
+                        axis.major_tick_line_alpha = 0
+                        axis.minor_tick_line_alpha = 0
 
-        hooks.append(_apply_axis_theme)
-        if view == "left":
-            hooks.append(_coverage_strip(coverage, viewport))
-        n_sites = len(sites)
-        site_label = "1 site" if n_sites == 1 else f"{n_sites} sites"
-        title = f"{metric_label} over Time ({site_label})" + (f" · {status}" if status else "")
-        timer.stop()
+            hooks.append(_apply_axis_theme)
+            if view == "left":
+                hooks.append(_coverage_strip(coverage, viewport))
+            n_sites = len(sites)
+            site_label = "1 site" if n_sites == 1 else f"{n_sites} sites"
+            title = f"{metric_label} over Time ({site_label})" + (f" · {status}" if status else "")
         return overlay.opts(
             responsive=True,
             title=title,
@@ -586,7 +581,7 @@ def build_timeseries_views(
         """Apply one fetched payload to the registered selection row."""
         if payload is None:
             return None
-        with stage("selection.update"):
+        with profiling.measure("selection.update"):
             filled = selection_state.fill_site(
                 entity_index,
                 times=payload["times"],
@@ -690,7 +685,7 @@ def build_timeseries_views(
         variable = data.display_variable
         client = map_click_client()
         target_doc = doc if doc is not None else pn.state.curdoc
-        _select_op = operation("borehole.select", site=entity_label, count=len(targets))
+        _select_op = profiling.operation("borehole.select", site=entity_label, count=len(targets))
         map_click_state.active_generation = generation
 
         async def _load_targets():
@@ -755,8 +750,8 @@ def build_timeseries_views(
             def _load_targets_sync():
                 failed: list[int] = []
                 try:
-                    with measure_operation(
-                        "borehole.select", site=entity_label, sites=len(targets)
+                    with profiling.measure(
+                        "borehole.select", mode="operation", site=entity_label, sites=len(targets)
                     ):
                         for target in targets:
                             eidx = int(target["entity_index"])
@@ -789,5 +784,4 @@ def build_timeseries_views(
 
         return int(targets[0]["entity_index"]) if targets else None
 
-    _build_stage.log()
     return line_left, line_mid, line_right, on_map_tap

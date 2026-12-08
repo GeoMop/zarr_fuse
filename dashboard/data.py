@@ -24,7 +24,7 @@ from dashboard.config import (
     read_variable_metadata,
     resolve_schema_fields,
 )
-from dashboard.perf_summary import count, stage
+from dashboard import profiling
 
 YEAR_PREVIEW_MAX_GETS = 24
 YEAR_PREVIEW_MAX_DECODED_BYTES = 16 * 1024**2
@@ -80,7 +80,7 @@ class _TimeseriesChunkPlan:
         for selectors in self.selections:
             if cancelled():
                 return {}
-            with stage("timeseries_window.read"):
+            with profiling.measure("timeseries_window.read"):
                 loaded = self.array.isel({self.fields.time: run, **selectors}).load()
             depth_positions = {
                 depth: pos for pos, depth in enumerate(selectors.get(depth_dim, []))
@@ -170,10 +170,10 @@ class LocalClient:
     def _open_node(self, view_name: Optional[str]) -> Any:
         handle = self._view_handle(view_name)
         if handle.name in self._nodes:
-            count("store.cache_hit")
+            profiling.count("store.cache_hit")
             return self._nodes[handle.name]
 
-        with stage("store.open"):
+        with profiling.measure("store.open", mode="auto"):
             schema = zf.schema.deserialize(handle.schema_path)
             schema.ds.ATTRS["STORE_URL"] = handle.store_uri
             node = zf.open_store(schema, MODE="r")
@@ -248,6 +248,7 @@ class LocalClient:
             group_path=group_path,
         )
 
+    @profiling.timed("get_map_data", mode="auto")
     def get_map_data(
         self,
         view_name: str | None,
@@ -256,8 +257,8 @@ class LocalClient:
         time_index: int = 0,
         depth_index: int = 0,
     ) -> dict[str, Any]:
-        with stage("get_map_data"):
-            return self._get_map_data(view_name, group_path, variable, time_index, depth_index)
+        """Load a map slice using the current map cache."""
+        return self._get_map_data(view_name, group_path, variable, time_index, depth_index)
 
     def _get_map_data(
         self,
@@ -275,7 +276,7 @@ class LocalClient:
         if cache_key in cache:
             cached = cache[cache_key]
             print(f"[cache] get_map_data: cache hit for {variable}")
-            count("map.cache_hit")
+            profiling.count("map.cache_hit")
             return cached
             
         view = self._view_config(view_name)
@@ -294,7 +295,7 @@ class LocalClient:
         if not lat_field or not lon_field:
             return {"status": "error", "reason": "lat/lon mapping is not configured"}
 
-        with stage("map.read"):
+        with profiling.measure("map.read"):
             node = self._get_group(view_name, group_path)
             ds = node.dataset
             if variable not in ds:
@@ -488,7 +489,7 @@ class LocalClient:
 
         selected_time_index = time_index
         selected_depth_index = depth_index
-        with stage("map.convert"):
+        with profiling.measure("map.convert"):
             sliced = _slice_map_arrays(selected_time_index, selected_depth_index)
 
             if sliced is None:
@@ -531,7 +532,7 @@ class LocalClient:
         backend_indexing: bool = False,
     ) -> tuple[xr.Dataset, SchemaFieldsConfig, pd.DatetimeIndex]:
         group_key = (view_name, group_path, backend_indexing)
-        with stage("timeseries_window.metadata"):
+        with profiling.measure("timeseries_window.metadata"):
             with cache.lock:
                 group = cache.groups.get(group_key)
             if group is None:
@@ -560,7 +561,7 @@ class LocalClient:
                 with cache.lock:
                     group = cache.groups.setdefault(group_key, (ds, fields, time_index))
             else:
-                count("timeseries_window.metadata_hit")
+                profiling.count("timeseries_window.metadata_hit")
         return group
 
     def get_timeseries_site_metadata(
@@ -708,7 +709,7 @@ class LocalClient:
         if not runs:
             return {}, "Selection exceeds read budget", (), None
 
-        count("timeseries.preview.estimated_gets", plan.gets_per_block * sum(
+        profiling.count("timeseries.preview.estimated_gets", plan.gets_per_block * sum(
             (run.stop - 1) // plan.time_chunk - run.start // plan.time_chunk + 1 for run in runs
         ))
         parts: PreviewParts = {entity: [] for entity in sites}
@@ -796,18 +797,18 @@ class LocalClient:
         entity_index = index(entity_index)
         depths = None if depth_indices is None else tuple(map(index, depth_indices))
         key = (*group_key, variable, entity_index, depths, start, end)
-        with stage("timeseries_window.cache"):
+        with profiling.measure("timeseries_window.cache"):
             with cache.lock:
                 result = cache.windows.get(key)
                 if result is not None:
                     cache.windows.move_to_end(key)
             if result is not None:
-                count("timeseries_window.cache_hit")
+                profiling.count("timeseries_window.cache_hit")
                 return _copy_timeseries_window(result)
 
         ds, fields, time_index = self._timeseries_group(cache, view_name, group_path)
 
-        with stage("timeseries_window.select"):
+        with profiling.measure("timeseries_window.select"):
             array = ds[variable]
             if fields.time not in array.dims or fields.entity not in array.dims:
                 raise ValueError(
@@ -838,7 +839,7 @@ class LocalClient:
                 selectors[depth_dim] = list(depths)
             selected = array.isel(selectors)
 
-        with stage("timeseries_window.read"):
+        with profiling.measure("timeseries_window.read"):
             result = selected.load()
         with cache.lock:
             cache.windows[key] = result

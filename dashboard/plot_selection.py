@@ -13,9 +13,8 @@ import panel as pn
 import param
 from panel.io.model import JSCode
 
-from dashboard.perf_summary import add_stage, count, measure_operation, stage
+from dashboard import profiling
 from dashboard.plot_styles import COLORS, MARKER_SHAPES, SHAPE_TO_SVG
-from dashboard.profiling import log_message, profiling_enabled
 
 
 class _PerfMetrics:
@@ -54,8 +53,8 @@ class _PerfMetrics:
         )
 
     def log(self) -> None:
-        if profiling_enabled():
-            log_message(self.report())
+        if profiling.profiling_enabled():
+            profiling.log_message(self.report())
 
 
 perf = _PerfMetrics()
@@ -308,9 +307,9 @@ class SelectionState(param.Parameterized):
         self._check_site_depths(site)
 
         if depth_changed:
-            with stage("fill_site.layout_notify"):
+            with profiling.measure("fill_site.layout_notify"):
                 self.layout_version += 1
-        with stage("fill_site.version_notify"):
+        with profiling.measure("fill_site.version_notify"):
             self._bump_version()
         return True
 
@@ -1073,18 +1072,19 @@ def build_plot_selection_panel(
         perf.full_rebuild_count += 1
         t0 = time.perf_counter()
         try:
-            with stage("table.rebuild"):
-                new_df, new_editors, new_formatters, _, _ = build_assignment_matrix(
-                    state, state.row_dim, state.col_dim
-                )
-                new_hidden = _hidden_columns(new_df, state.row_dim)
-                _rebuild_col_styles()
-                table.value = new_df
-                table.editors = new_editors
-                table.formatters = new_formatters
-                table.hidden_columns = new_hidden
+            new_df, new_editors, new_formatters, _, _ = build_assignment_matrix(
+                state, state.row_dim, state.col_dim
+            )
+            new_hidden = _hidden_columns(new_df, state.row_dim)
+            _rebuild_col_styles()
+            table.value = new_df
+            table.editors = new_editors
+            table.formatters = new_formatters
+            table.hidden_columns = new_hidden
         finally:
-            perf._append_bounded(perf.rebuild_duration_ms, (time.perf_counter() - t0) * 1000)
+            elapsed = time.perf_counter() - t0
+            perf._append_bounded(perf.rebuild_duration_ms, elapsed * 1000)
+            profiling.add_stage("table.rebuild", elapsed)
 
     def _cancel_bump_timer(*, clear_loading=False):
         nonlocal _bump_timer
@@ -1118,17 +1118,18 @@ def build_plot_selection_panel(
             _bump_timer.daemon = True
             _bump_timer.start()
 
-    def _flush_bump(generation=None):
+    def _flush_bump(generation: int | None = None) -> None:
+        """Run synchronous version watchers for the latest scheduled edit."""
         nonlocal _bump_timer
         if generation is not None and generation != _bump_generation:
             return
-        _bump_timer = None
-        perf.version_bump_count += 1
-        with measure_operation("selection.edit", version=state.version + 1):
-            count("selection.version_bump")
+        with profiling.measure("selection.edit.flush", mode="operation", version=state.version + 1):
+            _bump_timer = None
+            perf.version_bump_count += 1
+            profiling.count("selection.version_bump")
             state.version += 1
-        if table_loading is not None:
-            table_loading.visible = False
+            if table_loading is not None:
+                table_loading.visible = False
 
     def _sync_orientation(event=None):
         nonlocal _orientation_lock
@@ -1136,18 +1137,18 @@ def build_plot_selection_panel(
             return
         _orientation_lock = True
         try:
-            if row_select.value == col_select.value:
-                other = next(
-                    (k for k, v in available_dims.items() if v != row_select.value),
-                    None,
-                )
-                if other is not None:
-                    col_select.value = available_dims[other]
-            state.row_dim = row_select.value
-            state.col_dim = col_select.value
-            _cancel_bump_timer(clear_loading=True)
-            _rebuild_table()
-            with measure_operation("selection.orientation"):
+            with profiling.measure("selection.orientation", mode="operation"):
+                if row_select.value == col_select.value:
+                    other = next(
+                        (k for k, v in available_dims.items() if v != row_select.value),
+                        None,
+                    )
+                    if other is not None:
+                        col_select.value = available_dims[other]
+                state.row_dim = row_select.value
+                state.col_dim = col_select.value
+                _cancel_bump_timer(clear_loading=True)
+                _rebuild_table()
                 state.version += 1
         finally:
             _orientation_lock = False
