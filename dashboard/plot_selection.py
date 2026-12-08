@@ -11,9 +11,8 @@ import panel as pn
 import param
 from panel.io.model import JSCode
 
-from dashboard.perf_summary import add_stage, count, measure_operation, stage
+from dashboard import profiling
 from dashboard.plot_styles import COLORS, MARKER_SHAPES, SHAPE_TO_SVG
-from dashboard.profiling import log_message, profiling_enabled
 
 
 class _PerfMetrics:
@@ -51,8 +50,8 @@ class _PerfMetrics:
 
     def log(self) -> None:
         """Emit the current counters through the ``dashboard.performance`` logger."""
-        if profiling_enabled():
-            log_message(self.report())
+        if profiling.profiling_enabled():
+            profiling.log_message(self.report())
 
 
 perf = _PerfMetrics()
@@ -341,12 +340,12 @@ class SelectionState(param.Parameterized):
                 self._checked_count += 1
 
         if depth_changed:
-            with stage("fill_site.layout_notify"):
+            with profiling.measure("fill_site.layout_notify"):
                 self.layout_version += 1
             print(f"[SelectionState] Filled site idx={entity_index} (depths changed)")
         else:
             print(f"[SelectionState] Filled site idx={entity_index}")
-        with stage("fill_site.version_notify"):
+        with profiling.measure("fill_site.version_notify"):
             self._bump_version()
         return True
 
@@ -1082,7 +1081,7 @@ def build_plot_selection_panel(
         finally:
             elapsed = (time.perf_counter() - t0) * 1000
             perf.rebuild_duration_ms.append(elapsed)
-            add_stage("table.rebuild", elapsed / 1000.0)
+            profiling.add_stage("table.rebuild", elapsed / 1000.0)
 
     def _cancel_bump_timer(*, clear_loading=False):
         nonlocal _bump_timer
@@ -1117,14 +1116,14 @@ def build_plot_selection_panel(
             _bump_timer.start()
 
     def _flush_bump(generation: int | None = None) -> None:
-        """Notify version watchers for the latest scheduled edit."""
+        """Run synchronous version watchers for the latest scheduled edit."""
         nonlocal _bump_timer
         if generation is not None and generation != _bump_generation:
             return
-        with measure_operation("selection.edit.flush", version=state.version + 1):
+        with profiling.measure("selection.edit.flush", mode="operation", version=state.version + 1):
             _bump_timer = None
             perf.version_bump_count += 1
-            count("selection.version_bump")
+            profiling.count("selection.version_bump")
             state.version += 1
             if table_loading is not None:
                 table_loading.visible = False
@@ -1136,7 +1135,7 @@ def build_plot_selection_panel(
             return
         _orientation_lock = True
         try:
-            with measure_operation("selection.orientation"):
+            with profiling.measure("selection.orientation", mode="operation"):
                 if row_select.value == col_select.value:
                     other = next(
                         (k for k, v in available_dims.items() if v != row_select.value),

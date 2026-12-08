@@ -1,202 +1,88 @@
-"""Aggregate fine-grained dashboard probes into one summary per user operation.
-
-The dashboard's hot paths (timeseries fetches, selection-state mutations, plot
-redraws, config/schema reads) run many times inside a single user operation.
-Logging each one produces hundreds of records, so instead this module records
-cheap in-memory durations and counters into the *active* ``OperationSummary``
-and emits at most a handful of aggregated records when the operation ends.
-
-Design notes
-------------
-- ``dashboard/profiling.py`` is intentionally left unchanged: this layer only
-  uses its public ``log_event`` / ``profiling_enabled`` API.
-- Probes are near no-ops when profiling is disabled or when no operation is
-  active: no clock is read and nothing is formatted until ``emit``.
-- The summary stack is shared by asyncio tasks on the same thread. Keep
-  summary scopes within synchronous blocks and open a fresh scope inside
-  deferred callbacks. ``Operation.wrap`` restores log tags only.
-
-Emitted records (via ``logging.getLogger("dashboard.performance")``)::
-
-    event=op.summary op=7 session=... operation=variable.switch total_ms=812.4
-    event=op.stage op=7 stage=refresh_views count=1 total_ms=640.2 max_ms=640.2
-    event=op.counters op=7 plot.redraws=6 config.cache_hit=3
-"""
+"""Format and emit performance records through the dashboard performance logger."""
 
 from __future__ import annotations
 
-import contextlib
+import json
+import logging
 import threading
-import time
-from collections.abc import Iterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from dashboard.profiling import log_event, profiling_enabled
+if TYPE_CHECKING:
+    from dashboard.profiling import _Summary
 
-# Keep one operation's output bounded (target: a handful of records per operation).
+logger = logging.getLogger("dashboard.performance")
+_HANDLER_NAME = "dashboard.performance.console"
+_handler_lock = threading.Lock()
+_handler_ready = False
 _MAX_STAGE_LINES = 16
 _MAX_COUNTERS = 12
 
-_local = threading.local()
 
-
-class OperationSummary:
-    """Accumulates stage durations and counters for one user operation.
-
-    Only :meth:`emit` formats or logs anything; the hot-path methods just touch
-    a dict. Instances are created by :func:`begin` and are not thread-safe on
-    their own (see the module docstring for the threading model).
-    """
-
-    __slots__ = ("_counts", "_stages", "_start", "fields", "name")
-
-    def __init__(self, name: str, fields: dict[str, Any]) -> None:
-        self.name = name
-        self.fields = fields
-        self._stages: dict[str, list[float]] = {}
-        self._counts: dict[str, int] = {}
-        self._start = time.perf_counter()
-
-    def add_stage(self, name: str, seconds: float) -> None:
-        """Record one occurrence of ``name`` lasting ``seconds``."""
-        bucket = self._stages.get(name)
-        if bucket is None:
-            self._stages[name] = [seconds, seconds, 1.0]
-        else:
-            bucket[0] += seconds
-            bucket[1] = max(bucket[1], seconds)
-            bucket[2] += 1.0
-
-    def count(self, name: str, n: int = 1) -> None:
-        """Add ``n`` to the named counter."""
-        if n:
-            self._counts[name] = self._counts.get(name, 0) + n
-
-    def emit(self) -> None:
-        """Write the bounded summary through ``dashboard.profiling``."""
-        total_ms = (time.perf_counter() - self._start) * 1000.0
-        log_event(
-            "op.summary",
-            operation=self.name,
-            total_ms=round(total_ms, 1),
-            **self.fields,
-        )
-        ranked = sorted(
-            self._stages.items(), key=lambda item: item[1][0], reverse=True
-        )
-        for stage, (total_s, max_s, count) in ranked[:_MAX_STAGE_LINES]:
-            log_event(
-                "op.stage",
-                stage=stage,
-                count=int(count),
-                total_ms=round(total_s * 1000.0, 1),
-                max_ms=round(max_s * 1000.0, 1),
-            )
-        if self._counts:
-            counters = dict(
-                sorted(self._counts.items(), key=lambda item: item[1], reverse=True)
-            )
-            if len(counters) > _MAX_COUNTERS:
-                counters = dict(list(counters.items())[:_MAX_COUNTERS])
-            log_event("op.counters", **counters)
-
-
-def _stack() -> list[OperationSummary]:
-    stack = _local.__dict__.get("stack")
-    if stack is None:
-        stack = []
-        _local.stack = stack
-    return stack
-
-
-def _active() -> list[OperationSummary] | None:
-    """Return the current thread's summary stack, or ``None`` when empty."""
-    return _local.__dict__.get("stack")
-
-
-def current() -> OperationSummary | None:
-    """Return the innermost active summary on this thread, if any."""
-    stack = _local.__dict__.get("stack")
-    return stack[-1] if stack else None
-
-
-def begin(name: str, **fields: Any) -> OperationSummary | None:
-    """Start a summary; returns ``None`` (and records nothing) if disabled."""
-    if not profiling_enabled():
-        return None
-    summary = OperationSummary(name, fields)
-    _stack().append(summary)
-    return summary
-
-
-def end() -> None:
-    """Finish the innermost active summary and emit it, if any."""
-    stack = _local.__dict__.get("stack")
-    if stack:
-        stack.pop().emit()
-
-
-@contextlib.contextmanager
-def measure_operation(name: str, **fields: Any) -> Iterator[OperationSummary | None]:
-    """Measure one user operation, emitting a summary on exit."""
-    summary = begin(name, **fields)
-    try:
-        yield summary
-    finally:
-        if summary is not None:
-            end()
-
-
-def add_stage(name: str, seconds: float) -> None:
-    """Record a stage duration on the active summary (cheap no-op otherwise)."""
-    stack = _local.__dict__.get("stack")
-    if stack:
-        stack[-1].add_stage(name, seconds)
-
-
-def count(name: str, n: int = 1) -> None:
-    """Increment a counter on the active summary (cheap no-op otherwise)."""
-    stack = _local.__dict__.get("stack")
-    if stack:
-        stack[-1].count(name, n)
-
-
-@contextlib.contextmanager
-def stage(name: str) -> Iterator[None]:
-    """Time a block and record it on the active summary.
-
-    Unlike ``profiling.time_stage`` this never logs on its own, so it is safe
-    to use inside frequently called functions, loops and reactive callbacks.
-    """
-    stack = _local.__dict__.get("stack")
-    if not stack:
-        yield
+def _ensure_handler() -> None:
+    global _handler_ready
+    if _handler_ready:
         return
-    summary = stack[-1]
-    start = time.perf_counter()
-    try:
-        yield
-    finally:
-        summary.add_stage(name, time.perf_counter() - start)
-
-
-class Timer:
-    """Manual start/stop timer that records only into the active summary.
-
-    Use for functions with early returns where a ``with`` block would force a
-    large re-indentation; create at entry and call :meth:`stop` before each
-    return. When no summary is active it reads no clock.
-    """
-
-    __slots__ = ("_name", "_start")
-
-    def __init__(self, name: str) -> None:
-        self._name = name
-        self._start = time.perf_counter() if _active() else None
-
-    def stop(self) -> None:
-        """Record the elapsed time once; subsequent calls are ignored."""
-        if self._start is None:
+    with _handler_lock:
+        if _handler_ready:
             return
-        add_stage(self._name, time.perf_counter() - self._start)
-        self._start = None
+        if not any(handler.name == _HANDLER_NAME for handler in logger.handlers):
+            handler = logging.StreamHandler()
+            handler.set_name(_HANDLER_NAME)
+            handler.setFormatter(logging.Formatter("[perf] %(message)s"))
+            logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        _handler_ready = True
+
+
+def _format_value(value: Any) -> str:
+    if isinstance(value, str):
+        if value and all(c.isalnum() or c in "._-/:+" for c in value):
+            return value
+        return json.dumps(value, ensure_ascii=False)
+    return str(value).replace("\n", "\\n").replace("\r", "\\r")
+
+
+def _suffix(fields: dict[str, Any]) -> str:
+    return "".join(f" {key}={_format_value(value)}" for key, value in fields.items())
+
+
+def log_stage(name: str, duration_s: float, fields: dict[str, Any]) -> None:
+    """Write a standalone timing record."""
+    _ensure_handler()
+    logger.info("stage=%s duration_ms=%.3f%s", name, duration_s * 1000, _suffix(fields))
+
+
+def log_event(name: str, fields: dict[str, Any]) -> None:
+    """Write a named performance event."""
+    _ensure_handler()
+    logger.info("event=%s%s", name, _suffix(fields))
+
+
+def log_message(message: str, fields: dict[str, Any]) -> None:
+    """Write an existing performance report with its correlation fields."""
+    _ensure_handler()
+    logger.info("%s%s", message, _suffix(fields))
+
+
+def log_summary(name: str, elapsed: float, fields: dict[str, Any], summary: _Summary) -> None:
+    """Write the total and the highest-cost stages and counters of a closed operation."""
+    log_event("op.summary", {"operation": name, "total_ms": round(elapsed * 1000, 1), **fields})
+    tags = {key: fields[key] for key in ("op", "session") if key in fields}
+    ranked = sorted(summary.stages, key=lambda stage: summary.stages[stage].total_s, reverse=True)
+    for stage in ranked[:_MAX_STAGE_LINES]:
+        stats = summary.stages[stage]
+        log_event(
+            "op.stage",
+            {
+                **tags,
+                "stage": stage,
+                "count": stats.count,
+                "total_ms": round(stats.total_s * 1000, 1),
+                "max_ms": round(stats.max_s * 1000, 1),
+            },
+        )
+    if summary.counters:
+        ranked = sorted(summary.counters, key=summary.counters.__getitem__, reverse=True)
+        counters = {name: summary.counters[name] for name in ranked[:_MAX_COUNTERS]}
+        log_event("op.counters", {**counters, **tags})

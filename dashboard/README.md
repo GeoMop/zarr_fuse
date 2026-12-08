@@ -76,11 +76,15 @@ zf-dashboard
 
 Profiling sends timing and event records to the `dashboard.performance` logger. The profiling modules support:
 
-- Timing configuration and schema parsing and data access stages.
-- Counting configuration, store, and data cache hits.
+- Timing data access stages and counting store and data cache hits.
 - Measuring map-view construction and plot-selection operations.
 - Measuring outgoing Bokeh `PATCH-DOC` WebSocket messages, including serialized message size and server-side send time.
 - Aggregating measurements by operation when an operation summary is active.
+
+Use `@profiling.timed(...)` to measure a function or `profiling.measure(...)` for a block, including
+synchronous Param watcher work. Use `mode="operation"` for a separate summary or `mode="auto"` to
+record a stage in the active summary and start a summary for a standalone call. `perf_summary.py`
+formats performance records. Debug output uses the separate `dashboard.debug` logger.
 
 For example, a logged timing record may look like:
 
@@ -88,7 +92,9 @@ For example, a logged timing record may look like:
 [perf] stage=build_map_view duration_ms=120.450 status=ok
 ```
 
-The WebSocket probe (`patch_probe.py`) is installed by `serve_dashboard.py` and is inactive unless profiling is enabled. Reported send time covers server-side serialization and writing to the connection; it does not represent complete browser rendering time.
+The WebSocket probe (`patch_probe.py`) is installed by `serve_dashboard.py` when profiling is enabled.
+Reported send time covers server-side serialization and writing to the connection. Browser rendering
+time is outside this measurement.
 
 **Debug logging** is controlled independently by `DASHBOARD_DEBUG`:
 
@@ -235,8 +241,8 @@ Developer utilities are in [scripts/](scripts). Scripts read `ZF_S3_*` credentia
 - `map_views.py` — geographic map visualizations and map timing.
 - `multi_time_views.py` — time-series plots.
 - `plot_selection.py` — plot selection state and performance counters.
-- `profiling.py` — optional structured performance logging (`DASHBOARD_PROFILE`).
-- `perf_summary.py` — per-operation aggregation of timing measurements and counters.
+- `profiling.py` — opt-in timing, operation summaries, and counters (`DASHBOARD_PROFILE`).
+- `perf_summary.py` — formatting and output for performance records.
 - `patch_probe.py` — optional outgoing Bokeh WebSocket patch measurements.
 - `debug_log.py` — optional debug diagnostics (`DASHBOARD_DEBUG`).
 - `sidebar.py` — sidebar controls and depth selector.

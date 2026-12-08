@@ -9,7 +9,6 @@ from dotenv import load_dotenv
 from zarr_fuse import schema as zf_schema
 
 from dashboard.debug_log import debug, debug_enabled
-from dashboard.perf_summary import count, stage
 
 VIEWS_ENV_VAR = "ZF_VIEW_PATH"
 LEGACY_ENDPOINTS_ENV_VAR = "ENDPOINTS_PATH"
@@ -42,24 +41,16 @@ _view_config_cache: dict[Path, dict] = {}
 def _parse_view_config(config_path: Path) -> dict:
     """Parse zf_view.yaml once and cache the result for the process lifetime."""
     key = config_path.resolve()
-    cached = _view_config_cache.get(key)
-    if cached is not None:
-        count("config.cache_hit")
-        return cached
-    with stage("config.file.read"):
-        text = key.read_text(encoding="utf-8")
-    with stage("config.parse"):
-        parsed = yaml.safe_load(text) or {}
-    _view_config_cache[key] = parsed
-    return parsed
+    if key not in _view_config_cache:
+        with key.open(encoding="utf-8") as file:
+            _view_config_cache[key] = yaml.safe_load(file) or {}
+    return _view_config_cache[key]
 
 
 def _load_schema_file(schema_path: Path) -> Any:
-    """Read and parse one schema YAML file, timing file I/O vs parse separately."""
-    with stage("schema.file.read"):
-        text = schema_path.read_text(encoding="utf-8")
-    with stage("schema.parse"):
-        return yaml.safe_load(text)
+    """Read and parse one schema YAML file."""
+    with schema_path.open(encoding="utf-8") as file:
+        return yaml.safe_load(file)
 
 
 @dataclass
