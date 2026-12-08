@@ -84,7 +84,8 @@ Profiling sends timing and event records to the `dashboard.performance` logger. 
 Use `@profiling.timed(...)` to measure a function or `profiling.measure(...)` for a block, including
 synchronous Param watcher work. Use `mode="operation"` for a separate summary or `mode="auto"` to
 record a stage in the active summary and start a summary for a standalone call. `perf_summary.py`
-formats performance records. Debug output uses the separate `dashboard.debug` logger.
+formats performance records. Initial load, view switches, and map selections can span deferred callbacks.
+Their stages carry an operation ID and session when available. Debug output uses the separate `dashboard.debug` logger.
 
 For example, a logged timing record may look like:
 
