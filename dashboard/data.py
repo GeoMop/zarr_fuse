@@ -16,7 +16,7 @@ from dashboard.config import (
     read_variable_metadata,
     resolve_schema_fields,
 )
-from dashboard.perf_summary import count, stage
+from dashboard import profiling
 
 
 @dataclass
@@ -81,10 +81,10 @@ class LocalClient:
     def _open_node(self, view_name: Optional[str]) -> Any:
         handle = self._view_handle(view_name)
         if handle.name in self._nodes:
-            count("store.cache_hit")
+            profiling.count("store.cache_hit")
             return self._nodes[handle.name]
 
-        with stage("store.open"):
+        with profiling.measure("store.open", mode="auto"):
             schema = zf.schema.deserialize(handle.schema_path)
             schema.ds.ATTRS["STORE_URL"] = handle.store_uri
             node = zf.open_store(schema, MODE="r")
@@ -159,6 +159,7 @@ class LocalClient:
             group_path=group_path,
         )
 
+    @profiling.timed("get_map_data", mode="auto")
     def get_map_data(
         self,
         view_name: str | None,
@@ -167,8 +168,8 @@ class LocalClient:
         time_index: int = 0,
         depth_index: int = 0,
     ) -> dict[str, Any]:
-        with stage("get_map_data"):
-            return self._get_map_data(view_name, group_path, variable, time_index, depth_index)
+        """Load data using this client's current cache."""
+        return self._get_map_data(view_name, group_path, variable, time_index, depth_index)
 
     def _get_map_data(
         self,
@@ -186,7 +187,7 @@ class LocalClient:
         if cache_key in cache:
             cached = cache[cache_key]
             print(f"[cache] get_map_data: cache hit for {variable}")
-            count("map.cache_hit")
+            profiling.count("map.cache_hit")
             return cached
             
         view = self._view_config(view_name)
@@ -205,7 +206,7 @@ class LocalClient:
         if not lat_field or not lon_field:
             return {"status": "error", "reason": "lat/lon mapping is not configured"}
 
-        with stage("map.read"):
+        with profiling.measure("map.read"):
             node = self._get_group(view_name, group_path)
             ds = node.dataset
             if variable not in ds:
@@ -399,7 +400,7 @@ class LocalClient:
 
         selected_time_index = time_index
         selected_depth_index = depth_index
-        with stage("map.convert"):
+        with profiling.measure("map.convert"):
             sliced = _slice_map_arrays(selected_time_index, selected_depth_index)
 
             if sliced is None:
@@ -433,6 +434,7 @@ class LocalClient:
         cache[cache_key] = result
         return result
 
+    @profiling.timed("get_timeseries_data", mode="auto")
     def get_timeseries_data(
         self,
         view_name: str | None,
@@ -442,10 +444,10 @@ class LocalClient:
         variable: str | None = None,
         entity_index: int | None = None,
     ) -> dict[str, Any]:
-        with stage("get_timeseries_data"):
-            return self._get_timeseries_data(
-                view_name, group_path, lat, lon, variable, entity_index
-            )
+        """Load data using this client's current cache."""
+        return self._get_timeseries_data(
+            view_name, group_path, lat, lon, variable, entity_index
+        )
 
     def _get_timeseries_data(
         self,
@@ -467,7 +469,7 @@ class LocalClient:
         if cache_key in cache:
             cached = cache[cache_key]
             print(f"[cache] get_timeseries_data: cache hit for {variable}")
-            count("timeseries.cache_hit")
+            profiling.count("timeseries.cache_hit")
             return cached
             
         view = self._view_config(view_name)
@@ -499,7 +501,7 @@ class LocalClient:
         if lat_var is None or lon_var is None:
             return {"status": "error", "reason": f"{lat_field}/{lon_field} not found"}
 
-        with stage("ts.coords"):
+        with profiling.measure("ts.coords"):
             if time_field and time_field in lat_var.dims:
                 lat_var = lat_var.isel({time_field: 0})
             if time_field and time_field in lon_var.dims:
@@ -529,7 +531,7 @@ class LocalClient:
                     "reason": f"entity_index {idx} is out of range for available entities {available_min}..{available_max}",
                 }
 
-        with stage("ts.read"):
+        with profiling.measure("ts.read"):
             entity_names = None
             if entity_field and entity_field in ds:
                 entity_arr = ds[entity_field]
@@ -554,7 +556,7 @@ class LocalClient:
             else:
                 depth_values = [np.nan] * max(len(series), 1)
 
-        with stage("ts.convert"):
+        with profiling.measure("ts.convert"):
             result = {
                 "status": "success",
                 "times": time_values,

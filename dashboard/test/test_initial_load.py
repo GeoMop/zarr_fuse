@@ -12,7 +12,7 @@ import pytest
 from bokeh.document import Document
 from panel.io.state import set_curdoc
 
-from dashboard import composed, profiling
+from dashboard import composed, perf_summary, profiling
 from dashboard.data import DashboardData
 from dashboard.plot_selection import SelectionState
 
@@ -230,9 +230,9 @@ def test_startup_uses_available_variable_for_map_and_default_site(startup, confi
 def test_startup_logs_one_initial_load_total_after_population(startup, monkeypatch, caplog) -> None:
     """The build and population stages share a single end-to-end operation."""
     monkeypatch.setattr(profiling, "_ENABLED", True)
-    monkeypatch.setattr(profiling, "_handler_ready", True)
-    monkeypatch.setattr(profiling.logger, "propagate", True)
-    caplog.set_level(logging.INFO, logger=profiling.logger.name)
+    monkeypatch.setattr(perf_summary, "_handler_ready", True)
+    monkeypatch.setattr(perf_summary.logger, "propagate", True)
+    caplog.set_level(logging.INFO, logger=perf_summary.logger.name)
 
     async def run() -> None:
         with set_curdoc(Document()):
