@@ -53,17 +53,9 @@ def perf_log(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     handler = _CapturingHandler()
     handler.setLevel(logging.DEBUG)
-    profiling.logger.addHandler(handler)
+    perf_summary.logger.addHandler(handler)
     yield captured
-    profiling.logger.removeHandler(handler)
-
-
-@pytest.fixture(autouse=True)
-def _reset_summary_stack() -> None:
-    """Ensure no thread-local summary leaks between tests."""
-    perf_summary._local.__dict__.pop("stack", None)
-    yield
-    perf_summary._local.__dict__.pop("stack", None)
+    perf_summary.logger.removeHandler(handler)
 
 
 def _stage_counts(lines: list[str]) -> dict[str, int]:
@@ -88,7 +80,7 @@ def _run_fill(monkeypatch: pytest.MonkeyPatch, profiling_on: bool) -> dict[str, 
     monkeypatch.setattr(profiling, "_ENABLED", profiling_on)
     state = SelectionState()
     state.register_site(entity_index=7, site_id="BH-7")
-    with perf_summary.measure_operation("borehole.select"):
+    with profiling.measure("borehole.select", mode="operation"):
         first = state.fill_site(
             entity_index=7,
             series=[[1.0, 2.0], [3.0, 4.0]],
@@ -120,7 +112,7 @@ class TestFillSiteNotifyStages:
     def test_records_layout_and_version_notify(self, perf_log: list[str]) -> None:
         state = SelectionState()
         state.register_site(entity_index=7, site_id="BH-7")
-        with perf_summary.measure_operation("borehole.select"):
+        with profiling.measure("borehole.select", mode="operation"):
             ok = state.fill_site(
                 entity_index=7,
                 series=[[1.0, 2.0]],
@@ -142,7 +134,7 @@ class TestFillSiteNotifyStages:
             times=pd.to_datetime(["2020-01-01", "2020-01-02"]),
             depths=[0.0, 1.0],
         )
-        with perf_summary.measure_operation("borehole.select"):
+        with profiling.measure("borehole.select", mode="operation"):
             state.fill_site(
                 entity_index=7,
                 series=[[1.0, 2.0]],
@@ -156,7 +148,7 @@ class TestFillSiteNotifyStages:
 
     def test_unknown_site_records_no_stages(self, perf_log: list[str]) -> None:
         state = SelectionState()
-        with perf_summary.measure_operation("borehole.select"):
+        with profiling.measure("borehole.select", mode="operation"):
             ok = state.fill_site(
                 entity_index=99,
                 series=[[1.0]],
@@ -179,7 +171,7 @@ class TestFillSiteNotifyStages:
         )
 
         assert perf_log == [], f"probes must stay silent outside an operation: {perf_log}"
-        assert perf_summary.current() is None
+        assert profiling._active_summary() is None
 
     def test_behaviour_identical_with_and_without_recording(
         self, monkeypatch: pytest.MonkeyPatch
@@ -302,7 +294,7 @@ class TestBoreholeSelectPipeline:
 
         assert selected == 7
         assert state.checked_combinations() == {("BH-7", 0.0), ("BH-7", 1.0)}
-        assert perf_summary.current() is None
+        assert profiling._active_summary() is None
 
 
 def test_stage_budget_covers_expected_borehole_select_stages(perf_log: list[str]) -> None:
@@ -310,9 +302,9 @@ def test_stage_budget_covers_expected_borehole_select_stages(perf_log: list[str]
     assert perf_summary._MAX_STAGE_LINES == 16
     assert len(EXPECTED_BOREHOLE_SELECT_STAGES) <= perf_summary._MAX_STAGE_LINES
 
-    with perf_summary.measure_operation("borehole.select"):
+    with profiling.measure("borehole.select", mode="operation"):
         for name in EXPECTED_BOREHOLE_SELECT_STAGES:
-            with perf_summary.stage(name):
+            with profiling.measure(name):
                 pass
 
     counts = _stage_counts(perf_log)

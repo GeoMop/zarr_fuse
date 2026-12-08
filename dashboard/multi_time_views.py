@@ -9,10 +9,9 @@ import pandas as pd
 import panel as pn
 from holoviews import streams
 
+from dashboard import profiling
 from dashboard.config import _resolve_fields_for_group_raw
 from dashboard.debug_log import debug
-from dashboard.perf_summary import Timer, count, measure_operation, stage
-from dashboard.profiling import log_message, operation, time_stage
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +28,7 @@ class MapClickOperation:
         return self.active_generation is not None
 
 
+@profiling.timed("fill_registered_site", mode="stage")
 def fetch_registered_site_payload(
     client: Any,
     view_name: str | None,
@@ -42,9 +42,7 @@ def fetch_registered_site_payload(
     and request arguments; callers apply any returned payload on the document
     thread.
     """
-    timer = Timer("fill_registered_site")
     if not variable:
-        timer.stop()
         return None
     figure = client.get_timeseries_data(
         view_name,
@@ -56,8 +54,7 @@ def fetch_registered_site_payload(
     )
     if figure.get("status") == "error":
         reason = figure.get("reason", "Failed to load timeseries")
-        timer.stop()
-        count("fill_registered_site.error")
+        profiling.count("fill_registered_site.error")
         return None
 
     times = pd.to_datetime(figure.get("times", []))
@@ -65,8 +62,7 @@ def fetch_registered_site_payload(
     series = [np.array(values, dtype=float) for values in figure.get("series", [])]
     resolved_index = int(figure.get("borehole_index", entity_index))
     if not series:
-        timer.stop()
-        count("fill_registered_site.no_data")
+        profiling.count("fill_registered_site.no_data")
         return None
     if resolved_index != entity_index:
         logger.warning(
@@ -74,7 +70,6 @@ def fetch_registered_site_payload(
             resolved_index,
             entity_index,
         )
-    timer.stop()
     return {
         "resolved_index": resolved_index,
         "series": series,
@@ -193,6 +188,7 @@ def fetch_default_site_figure(
     )
 
 
+@profiling.timed("build_timeseries_views")
 def build_timeseries_views(
     data,
     map_state,
@@ -206,6 +202,7 @@ def build_timeseries_views(
     initial_site: dict | None = None,
     variable_metadata: dict | None = None,
 ):
+    """Build the linked time-series views and their site-selection callbacks."""
     if map_click_client is None:
         map_click_client = lambda: data.client
     if map_click_state is None:
@@ -213,7 +210,6 @@ def build_timeseries_views(
     if map_click_generation is None:
         map_click_generation = lambda: 0
 
-    _build_stage = time_stage("build_timeseries_views")
     view_config = data.client.get_view(data.view_name)
     defaults_config = view_config["defaults"]
     default_site_name = defaults_config.get("default_site")
@@ -246,7 +242,7 @@ def build_timeseries_views(
         """Apply a fetched time-series figure to the selection on the document thread."""
         if fig.get("status") == "error":
             reason = fig.get("reason", "Failed to load timeseries")
-            count("fetch_timeseries.error")
+            profiling.count("fetch_timeseries.error")
             return None
 
         times = pd.to_datetime(fig.get("times", []))
@@ -256,7 +252,7 @@ def build_timeseries_views(
         borehole_name = fig.get("borehole_name")
 
         site_id = borehole_name if borehole_name else f"{entity_label}_{entity_index}"
-        with stage("selection.update"):
+        with profiling.measure("selection.update"):
             exists = any(s["entity_index"] == entity_index for s in selection_state.sites)
             if exists:
                 # In-place refresh on a variable change: preserve identity, checked
@@ -270,7 +266,7 @@ def build_timeseries_views(
                         times=pd.to_datetime([]),
                         depths=np.array([]),
                     )
-                    count("fetch_timeseries.blank")
+                    profiling.count("fetch_timeseries.blank")
                     return None
                 selection_state.update_site_data(
                     entity_index,
@@ -291,14 +287,14 @@ def build_timeseries_views(
     if initial_site is not None:
         _apply_site_figure(initial_site)
 
-    def _fetch_timeseries(lat, lon, marker_meta=None):
+    @profiling.timed("fetch_timeseries", mode="stage")
+    def _fetch_timeseries(lat, lon, marker_meta=None) -> int | None:
         """Fetch the current variable's timeseries and register a site.
 
         Returns the resolved ``entity_index`` on success, or ``None`` when no
         variable is selected or the fetch failed (callers can use this to
         report per-site failures without leaving stale data behind).
         """
-        _timer = Timer("fetch_timeseries")
         if not data.display_variable:
             return None
         marker_entity_index = marker_meta.get("entity_index") if isinstance(marker_meta, dict) else None
@@ -311,10 +307,7 @@ def build_timeseries_views(
             variable=data.display_variable,
             entity_index=selected_entity_index,
         )
-        try:
-            return _apply_site_figure(fig)
-        finally:
-            _timer.stop()
+        return _apply_site_figure(fig)
 
     def build_timeseries_overlay(view="left"):
         max_points = 5000 if view == "left" else None
@@ -506,7 +499,7 @@ def build_timeseries_views(
     def update_center_from_tap(event):
         if event.new is not None:
             nonlocal _center_time
-            with measure_operation("center.update"):
+            with profiling.measure("center.update", mode="operation"):
                 _center_time = pd.to_datetime(event.new)
                 if render_spinner is not None:
                     render_spinner.visible = True
@@ -589,104 +582,103 @@ def build_timeseries_views(
         nonlocal _right_ylim_cache, _right_ylim_key
         nonlocal _overlay_cache, _overlay_version
         nonlocal _marker_state
-        _view_timer = Timer("create_timeseries_view")
-        count("plot.redraws")
-        if selection_state is None:
-            empty_df = pd.DataFrame({time_dim: pd.to_datetime([]), y_axis_label: []})
-            return hv.Overlay([hv.Curve(empty_df, time_dim, y_axis_label)])
+        with profiling.measure("create_timeseries_view"):
+            profiling.count("plot.redraws")
+            if selection_state is None:
+                empty_df = pd.DataFrame({time_dim: pd.to_datetime([]), y_axis_label: []})
+                return hv.Overlay([hv.Curve(empty_df, time_dim, y_axis_label)])
 
-        selected_combos = selection_state.get_selected_combinations()
-        times = next(
-            (s["times"] for s in selection_state.sites if len(s["times"]) > 0),
-            None,
-        )
-        if times is None or len(times) == 0:
-            empty_df = pd.DataFrame({time_dim: pd.to_datetime([]), y_axis_label: []})
-            return hv.Overlay([hv.Curve(empty_df, time_dim, y_axis_label)])
+            selected_combos = selection_state.get_selected_combinations()
+            times = next(
+                (s["times"] for s in selection_state.sites if len(s["times"]) > 0),
+                None,
+            )
+            if times is None or len(times) == 0:
+                empty_df = pd.DataFrame({time_dim: pd.to_datetime([]), y_axis_label: []})
+                return hv.Overlay([hv.Curve(empty_df, time_dim, y_axis_label)])
 
-        if center is not None:
-            _center_time = center
-        elif _center_time is None:
-            _center_time = times.min() + 0.95 * (times.max() - times.min())
-        center_time = _center_time
+            if center is not None:
+                _center_time = center
+            elif _center_time is None:
+                _center_time = times.min() + 0.95 * (times.max() - times.min())
+            center_time = _center_time
 
-        if view == "left":
-            xlim = (times.min(), times.max())
-            if _left_ylim_version != selection_state.version:
-                _left_ylim_cache = _compute_ylim(times, selected_combos, xlim)
-                _left_ylim_version = selection_state.version
-            ylim = _left_ylim_cache
-        elif view == "mid":
-            xlim = clamp_range(center_time, mid_span, times)
-            _mid_key = (selection_state.version, center_time)
-            if _mid_key != _mid_ylim_key:
-                _mid_ylim_cache = _compute_ylim(times, selected_combos, xlim)
-                _mid_ylim_key = _mid_key
-            ylim = _mid_ylim_cache
-        else:
-            xlim = clamp_range(center_time, right_span, times)
-            _right_key = (selection_state.version, center_time)
-            if _right_key != _right_ylim_key:
-                _right_ylim_cache = _compute_ylim(times, selected_combos, xlim)
-                _right_ylim_key = _right_key
-            ylim = _right_ylim_cache
+            if view == "left":
+                xlim = (times.min(), times.max())
+                if _left_ylim_version != selection_state.version:
+                    _left_ylim_cache = _compute_ylim(times, selected_combos, xlim)
+                    _left_ylim_version = selection_state.version
+                ylim = _left_ylim_cache
+            elif view == "mid":
+                xlim = clamp_range(center_time, mid_span, times)
+                _mid_key = (selection_state.version, center_time)
+                if _mid_key != _mid_ylim_key:
+                    _mid_ylim_cache = _compute_ylim(times, selected_combos, xlim)
+                    _mid_ylim_key = _mid_key
+                ylim = _mid_ylim_cache
+            else:
+                xlim = clamp_range(center_time, right_span, times)
+                _right_key = (selection_state.version, center_time)
+                if _right_key != _right_ylim_key:
+                    _right_ylim_cache = _compute_ylim(times, selected_combos, xlim)
+                    _right_ylim_key = _right_key
+                ylim = _right_ylim_cache
 
-        if _overlay_version != selection_state.version:
-            with stage("ts.overlay"):
-                _overlay_cache["left"] = build_timeseries_overlay(view="left")
-                _overlay_cache["full"] = build_timeseries_overlay(view="full")
-            _overlay_version = selection_state.version
-        overlay = _overlay_cache["left"] if view == "left" else _overlay_cache["full"]
-        marker_window = None
-        _marker_key = (selection_state.version, center)
-        _marker_adapt = _marker_state[view]
-        if _marker_adapt[0] != _marker_key:
-            _marker_adapt[0] = _marker_key
-            _marker_adapt[1] = x_range
-        elif x_range is not None and x_range != _marker_adapt[1]:
-            _marker_adapt[1] = x_range
-            marker_window = x_range
-        with stage("ts.markers"):
-            overlay = overlay * build_marker_overlay(view=view, x_range=marker_window, xlim=xlim)
-        overlay = overlay * hv.VLine(center_time).opts(color="red", line_width=2)
-        debug(
-            "[ylim] view=%s xlim=(%s, %s) ylim=%s",
-            view,
-            xlim[0],
-            xlim[1],
-            ylim,
-        )
-        if ylim is None:
-            full_xlim = (times.min(), times.max())
-            ylim = _compute_ylim(times, selected_combos, full_xlim)
-            debug("[ylim] fallback to full range: %s", ylim)
-        full_bounds = (times.min(), times.max())
-        max_interval_ms = None
-        if view == "mid":
-            max_interval_ms = int(mid_span.total_seconds() * 1000)
-        elif view == "right":
-            max_interval_ms = int(right_span.total_seconds() * 1000)
-        hooks = []
-        _view_reset = {"left": _left_reset_key, "mid": _mid_reset_key, "right": _right_reset_key}[view]
-        current_key = (selection_state.version, center)
-        if x_range is None or _view_reset[0] != current_key:
-            hooks.append(_make_xrange_hook(xlim, bounds=full_bounds, max_interval_ms=max_interval_ms))
-            if ylim:
-                hooks.append(_make_yrange_hook(ylim))
-            _view_reset[0] = current_key
+            if _overlay_version != selection_state.version:
+                with profiling.measure("ts.overlay"):
+                    _overlay_cache["left"] = build_timeseries_overlay(view="left")
+                    _overlay_cache["full"] = build_timeseries_overlay(view="full")
+                _overlay_version = selection_state.version
+            overlay = _overlay_cache["left"] if view == "left" else _overlay_cache["full"]
+            marker_window = None
+            _marker_key = (selection_state.version, center)
+            _marker_adapt = _marker_state[view]
+            if _marker_adapt[0] != _marker_key:
+                _marker_adapt[0] = _marker_key
+                _marker_adapt[1] = x_range
+            elif x_range is not None and x_range != _marker_adapt[1]:
+                _marker_adapt[1] = x_range
+                marker_window = x_range
+            with profiling.measure("ts.markers"):
+                overlay = overlay * build_marker_overlay(view=view, x_range=marker_window, xlim=xlim)
+            overlay = overlay * hv.VLine(center_time).opts(color="red", line_width=2)
+            debug(
+                "[ylim] view=%s xlim=(%s, %s) ylim=%s",
+                view,
+                xlim[0],
+                xlim[1],
+                ylim,
+            )
+            if ylim is None:
+                full_xlim = (times.min(), times.max())
+                ylim = _compute_ylim(times, selected_combos, full_xlim)
+                debug("[ylim] fallback to full range: %s", ylim)
+            full_bounds = (times.min(), times.max())
+            max_interval_ms = None
+            if view == "mid":
+                max_interval_ms = int(mid_span.total_seconds() * 1000)
+            elif view == "right":
+                max_interval_ms = int(right_span.total_seconds() * 1000)
+            hooks = []
+            _view_reset = {"left": _left_reset_key, "mid": _mid_reset_key, "right": _right_reset_key}[view]
+            current_key = (selection_state.version, center)
+            if x_range is None or _view_reset[0] != current_key:
+                hooks.append(_make_xrange_hook(xlim, bounds=full_bounds, max_interval_ms=max_interval_ms))
+                if ylim:
+                    hooks.append(_make_yrange_hook(ylim))
+                _view_reset[0] = current_key
 
-        def _apply_axis_theme(plot, element):
-            p = plot.state
-            p.axis.major_label_text_color = "#000000"
-            p.axis.axis_label_text_color = "#000000"
-            p.axis.axis_line_alpha = 0
-            p.axis.major_tick_line_alpha = 0
-            p.axis.minor_tick_line_alpha = 0
-        hooks.append(_apply_axis_theme)
+            def _apply_axis_theme(plot, element):
+                p = plot.state
+                p.axis.major_label_text_color = "#000000"
+                p.axis.axis_label_text_color = "#000000"
+                p.axis.axis_line_alpha = 0
+                p.axis.major_tick_line_alpha = 0
+                p.axis.minor_tick_line_alpha = 0
+            hooks.append(_apply_axis_theme)
 
-        n_sites = len(selection_state.sites)
-        site_label = "1 site" if n_sites == 1 else f"{n_sites} sites"
-        _view_timer.stop()
+            n_sites = len(selection_state.sites)
+            site_label = "1 site" if n_sites == 1 else f"{n_sites} sites"
         return overlay.opts(
             responsive=True,
             title=f"{metric_label} over Time ({site_label})",
@@ -740,7 +732,7 @@ def build_timeseries_views(
         """Apply one fetched payload to the registered selection row."""
         if payload is None:
             return None
-        with stage("selection.update"):
+        with profiling.measure("selection.update"):
             filled = selection_state.fill_site(
                 entity_index,
                 series=payload["series"],
@@ -848,7 +840,7 @@ def build_timeseries_views(
         variable = data.display_variable
         client = map_click_client()
         target_doc = doc if doc is not None else pn.state.curdoc
-        _select_op = operation("borehole.select", site=entity_label, count=len(targets))
+        _select_op = profiling.operation("borehole.select", site=entity_label, count=len(targets))
         map_click_state.active_generation = generation
 
         async def _load_targets():
@@ -910,8 +902,8 @@ def build_timeseries_views(
             def _load_targets_sync():
                 failed: list[int] = []
                 try:
-                    with measure_operation(
-                        "borehole.select", site=entity_label, sites=len(targets)
+                    with profiling.measure(
+                        "borehole.select", mode="operation", site=entity_label, sites=len(targets)
                     ):
                         for target in targets:
                             eidx = int(target["entity_index"])
@@ -954,5 +946,4 @@ def build_timeseries_views(
         """
         return _fetch_timeseries(0.0, 0.0, {"entity_index": int(entity_index)})
 
-    _build_stage.log()
     return line_left, line_mid, line_right, on_map_tap, fetch_site_entity

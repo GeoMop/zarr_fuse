@@ -12,7 +12,7 @@ from geoviews import tile_sources as gvts
 from holoviews.streams import RangeXY
 
 from dashboard.config import find_view_file, overlay_enabled
-from dashboard.profiling import time_stage
+from dashboard import profiling
 
 try:
     _vpath = find_view_file()
@@ -160,9 +160,9 @@ def fetch_map_payload(client, view_name: str, group_path: str, variable: str) ->
     )
 
 
+@profiling.timed("build_map_view")
 def build_map_view(data, tap_stream, *, map_payload: dict | None = None):
     """Build the map on the document thread from a supplied or freshly read slice."""
-    _stage = time_stage("build_map_view")
     base_map = gvts.OSM()
 
     view_config = data.client.get_view(data.view_name)
@@ -365,5 +365,4 @@ def build_map_view(data, tap_stream, *, map_payload: dict | None = None):
     if overlay_layer is not None:
         layers = base_map * overlay_layer * map_points_dmap
     map_view = layers.opts(xlim=xlim, ylim=ylim, framewise=True, axiswise=True)
-    _stage.log()
     return map_view, map_state
