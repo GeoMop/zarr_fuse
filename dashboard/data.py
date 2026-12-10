@@ -470,6 +470,38 @@ class LocalClient:
         cache[cache_key] = result
         return result
 
+    def get_timeseries_group(self, view_name: str, group_path: str):
+        """Get cached schema and time coordinates without loading measurements."""
+        return self._timeseries_group(self._timeseries_window_cache, view_name, group_path.strip("/"))
+
+    def _timeseries_group(self, cache: _TimeseriesWindowCache, view_name: str, group_path: str):
+        group_key = (view_name, group_path)
+        with profiling.measure("timeseries_window.metadata"):
+            with cache.lock:
+                group = cache.groups.get(group_key)
+            if group is None:
+                view = self._view_config(view_name)
+                fields = resolve_schema_fields(view.schema, group_path)
+                if fields is None:
+                    raise ValueError(
+                        f"No schema field mapping for group {group_path!r}"
+                    )
+                ds = self._get_group(view_name, group_path).dataset
+                time_index = ds.indexes.get(fields.time)
+                if not isinstance(time_index, pd.DatetimeIndex):
+                    raise ValueError(
+                        f"{fields.time!r} must be a decoded datetime dimension coordinate"
+                    )
+                if time_index.hasnans or not time_index.is_monotonic_increasing:
+                    raise ValueError(
+                        f"{fields.time!r} must be ascending and contain no NaT"
+                    )
+                with cache.lock:
+                    group = cache.groups.setdefault(group_key, (ds, fields, time_index))
+            else:
+                profiling.count("timeseries_window.metadata_hit")
+        return group
+
     def get_timeseries_window_data(
         self,
         view_name: str,
@@ -518,31 +550,7 @@ class LocalClient:
                 profiling.count("timeseries_window.cache_hit")
                 return _copy_timeseries_window(result)
 
-        with profiling.measure("timeseries_window.metadata"):
-            with cache.lock:
-                group = cache.groups.get(group_key)
-            if group is None:
-                view = self._view_config(view_name)
-                fields = resolve_schema_fields(view.schema, group_path)
-                if fields is None:
-                    raise ValueError(
-                        f"No schema field mapping for group {group_path!r}"
-                    )
-                ds = self._get_group(view_name, group_path).dataset
-                time_index = ds.indexes.get(fields.time)
-                if not isinstance(time_index, pd.DatetimeIndex):
-                    raise ValueError(
-                        f"{fields.time!r} must be a decoded datetime dimension coordinate"
-                    )
-                if time_index.hasnans or not time_index.is_monotonic_increasing:
-                    raise ValueError(
-                        f"{fields.time!r} must be ascending and contain no NaT"
-                    )
-                with cache.lock:
-                    group = cache.groups.setdefault(group_key, (ds, fields, time_index))
-            else:
-                profiling.count("timeseries_window.metadata_hit")
-        ds, fields, time_index = group
+        ds, fields, time_index = self._timeseries_group(cache, view_name, group_path)
 
         with profiling.measure("timeseries_window.select"):
             array = ds[variable]

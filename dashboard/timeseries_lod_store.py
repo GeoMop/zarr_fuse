@@ -1,6 +1,7 @@
 """Persist M4 levels locally and read selected series over a time window."""
 
 from collections.abc import Iterable, Sequence
+from hashlib import sha256
 from operator import index
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,6 +17,11 @@ from dashboard.timeseries_lod import M4Level
 FORMAT_VERSION = 1
 CHUNK_SAMPLES = 1024
 SERIES_DIMS = ("borehole", "depth")
+
+
+def time_axis_digest(timestamps: pd.DatetimeIndex) -> str:
+    """Identify the full UTC time axis with a platform-independent digest."""
+    return sha256(timestamps.as_unit("ns").asi8.astype("<i8", copy=False)).hexdigest()
 
 
 def write_lod_store(
@@ -69,6 +75,7 @@ def write_lod_store(
             "format_version": FORMAT_VERSION,
             "source": source,
             "source_shape": [len(ticks), *series_shape],
+            "source_time_digest": time_axis_digest(timestamps),
             "source_start_ns": int(ticks[0]) if len(ticks) else None,
             "source_end_ns": int(ticks[-1]) if len(ticks) else None,
             "bucket_origin_ns": bucket_origin.value,
@@ -145,25 +152,46 @@ def read_lod_window(
     end: pd.Timestamp | str,
 ) -> tuple[pd.DatetimeIndex, np.ndarray]:
     """Read one series over inclusive [start, end], returning UTC timestamps."""
+    group = store[f"lod_{level}"]
+    times, rows = locate_lod_window(group, borehole, depth, start, end)
+    return times, group["value"][borehole, depth, rows]
+
+
+def locate_lod_window(
+    group: zarr.Group,
+    borehole: int,
+    depth: int,
+    start: pd.Timestamp | str,
+    end: pd.Timestamp | str,
+    *,
+    neighbors: bool = False,
+    limit: int | None = None,
+) -> tuple[pd.DatetimeIndex, slice] | None:
+    """Find time rows before loading measurements, or return None for an oversized window."""
     start_ns, end_ns = pd.Timestamp(start).value, pd.Timestamp(end).value
     if start_ns == pd.NaT.value or end_ns == pd.NaT.value or start_ns > end_ns:
         raise ValueError("Window requires valid timestamps with start at or before end")
-    group = store[f"lod_{level}"]
-    readings = group["value"]
-    if not (0 <= borehole < readings.shape[0] and 0 <= depth < readings.shape[1]):
+    times = group["time"]
+    if not (0 <= borehole < times.shape[0] and 0 <= depth < times.shape[1]):
         raise IndexError("Invalid borehole or depth index")
-    chunk_samples = readings.chunks[-1]
+    chunk_samples = times.chunks[-1]
     count = int(group["sample_count"][borehole, depth])
     chunk_count = (count + chunk_samples - 1) // chunk_samples
     bounds = group["chunk_bounds"][borehole, depth, :chunk_count, :]
     first_chunk = int(np.searchsorted(bounds[:, 1], start_ns, side="left"))
     last_chunk = int(np.searchsorted(bounds[:, 0], end_ns, side="right"))
-    if first_chunk >= last_chunk:
-        return pd.DatetimeIndex([], tz="UTC"), np.empty(0, dtype=readings.dtype)
+    if limit is not None and (last_chunk - first_chunk - 2) * chunk_samples > limit:
+        return None  # The complete interior chunks alone exceed the budget.
 
-    first = first_chunk * chunk_samples
+    first = min(count, first_chunk * chunk_samples)
     last = min(count, last_chunk * chunk_samples)
-    ticks = group["time"][borehole, depth, first:last]
+    if neighbors:
+        first, last = max(0, first - 1), min(count, last + 1)
+    ticks = times[borehole, depth, first:last]
     lo = int(np.searchsorted(ticks, start_ns, side="left"))
     hi = int(np.searchsorted(ticks, end_ns, side="right"))
-    return pd.to_datetime(ticks[lo:hi], unit="ns", utc=True), readings[borehole, depth, first + lo:first + hi]
+    if limit is not None and hi - lo > limit:
+        return None
+    if neighbors:
+        lo, hi = max(0, lo - 1), min(len(ticks), hi + 1)
+    return pd.to_datetime(ticks[lo:hi], unit="ns", utc=True), slice(first + lo, first + hi)
