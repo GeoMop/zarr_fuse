@@ -597,7 +597,7 @@ def build_timeseries_views(
         for name in ("left", "mid", "right"):
             loader = TimeseriesLoader(data.client, *context, lod_path)
             windowed[name] = PaneWindow(
-                pn.state.curdoc, loader, raw_only=name != "left",
+                pn.state.curdoc, loader, raw_only=name == "right",
                 is_current=lambda: generation == map_click_generation()
                 and context == (data.view_name, data.group_path, data.display_variable),
             )

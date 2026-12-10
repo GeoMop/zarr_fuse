@@ -23,7 +23,7 @@ def build_lod_views(tmp_path, lod_source, monkeypatch):
     client.get_view = lambda _: {
         "defaults": {"default_site": "BH-A"}, "schema_display": {},
         "schema": {"fields": {"time": "time", "entity": "borehole", "vertical": "depth"}},
-        "visualization": {"timeseries": {"middle_window_days": 1, "right_window_hours": 1}},
+        "visualization": {"timeseries": {"middle_window_days": 1 / 48, "right_window_hours": 1}},
     }
     data = SimpleNamespace(client=client, view_name="bukov_endpoint", group_path="/bukov", display_variable="rock_temp")
     state = SelectionState()
@@ -54,6 +54,30 @@ def test_full_range_uses_lod_then_raw_on_zoom(tmp_path, lod_source, monkeypatch)
         assert raw_calls
         range_stream.event(x_range=(times[0], times[-1]))
         assert controllers[0].loaded[1].level > 0
+    finally:
+        for controller in controllers:
+            controller.close()
+
+
+def test_month_uses_the_same_store_and_day_keeps_exact_values(tmp_path, lod_source, monkeypatch):
+    views, controllers, raw_calls = build_lod_views(tmp_path, lod_source, monkeypatch)
+    try:
+        for controller in controllers:
+            controller.loader.point_budget = 8
+        for view in views[:3]:
+            hv.renderer("bokeh").get_plot(view)
+        assert controllers[0].loader.path == controllers[1].loader.path
+        assert controllers[1].loaded[1].level > 0
+        assert controllers[2].loaded[1].level == 0
+        assert len(raw_calls) == 1
+        assert controllers[1].loaded[0][0][1] - controllers[1].loaded[0][0][0] == pd.Timedelta(minutes=30)
+
+        times = lod_source[0].tz_localize(None)
+        tap = next(stream for stream in views[0].streams if isinstance(stream, streams.Tap))
+        old_day_window = controllers[2].loaded[0][0]
+        tap.event(x=times[24])
+        assert controllers[2].loaded[0][0] != old_day_window
+        assert controllers[2].loaded[0][0][0] <= times[24] <= controllers[2].loaded[0][0][1]
     finally:
         for controller in controllers:
             controller.close()
