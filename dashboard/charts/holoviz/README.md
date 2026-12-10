@@ -47,6 +47,31 @@ The dashboard is served at `https://zarr-fuse-<release>.dyn.cloud.e-infra.cz`.
 
 `values/minimal-required-values.yaml` holds placeholder credentials for `helm lint` and `helm template`.
 
+## Bukov rock-temperature LOD data
+
+LOD (level of detail) is opt-in. The generator reads the source store and saves smaller time-series summaries to a
+private persistent volume claim. Provision the claim in the release namespace. Use a storage class that supports
+mounting the claim from the Job and frontend pods according to how the cluster schedules them.
+
+Set `timeseriesLod.existingClaim` to the claim name and choose a `timeseriesLod.generation`, such as `v1`.
+With `frontend.config.enabled` set, install the chart to provide the view ConfigMap. Keep `timeseriesLod.enabled`
+false until the first generation is ready. Create a separate `ZF_S3_*` Secret with read access to the source
+for the generator. Render the Job with the same chart, config, image values, and release used by the dashboard.
+
+```bash
+helm template "$RELEASE" "$CHART" --namespace "$NAMESPACE" -f "$VALUES" \
+  --show-only templates/frontend/timeseries-lod-job.yaml \
+  --set timeseriesLod.job.enabled=true \
+  --set timeseriesLod.job.sourceSecret=lod-source-read > build-lod-job.yaml
+kubectl -n "$NAMESPACE" apply -f build-lod-job.yaml
+```
+
+Check that the Job succeeded before upgrading the chart with `timeseriesLod.enabled=true` and the generated
+generation. The frontend mounts the claim read-only. Keep `timeseriesLod.job.enabled` false in the Helm release.
+For refreshes, generate a new version while the frontend serves the current one. After the new Job succeeds,
+upgrade the release to point to that generation. Treat generated summaries as data with the same access needs
+as the original measurements.
+
 ## Upgrading from chart 0.2.x
 
 Chart 0.2.x used fixed names (`holoviz-frontend`, `holoviz-ingress`, `holoviz-frontend-secrets`). The new Ingress

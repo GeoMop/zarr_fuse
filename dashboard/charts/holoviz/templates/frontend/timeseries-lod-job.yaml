@@ -1,0 +1,54 @@
+{{- if .Values.timeseriesLod.job.enabled }}
+{{- if not .Values.frontend.config.enabled }}
+{{- fail "The timeseries LOD Job requires frontend.config.enabled" }}
+{{- end }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ printf "%s-lod-%s" (include "holoviz.fullname" . | trunc 23 | trimSuffix "-") .Values.timeseriesLod.generation }}
+  labels:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: timeseries-lod
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.frontend.securityContext.pod | nindent 8 }}
+      containers:
+        - name: build-lods
+          image: "{{ .Values.registry.host }}/{{ .Values.frontend.image.name }}:{{ .Values.frontend.image.tag }}"
+          imagePullPolicy: {{ .Values.frontend.image.pullPolicy }}
+          command: ["python", "-m", "dashboard.scripts.build_timeseries_lods"]
+          args:
+            - /opt/dashboard/config/zf_view.yaml
+            - {{ .Values.timeseriesLod.job.view | quote }}
+            - {{ .Values.timeseriesLod.job.group | quote }}
+            - --workdir
+            - {{ include "holoviz.lodWorkdir" . | quote }}
+          envFrom:
+            - secretRef:
+                name: {{ required "timeseriesLod.job.sourceSecret must name a read-only S3 credential Secret" .Values.timeseriesLod.job.sourceSecret | quote }}
+          env:
+            - name: SCHEMAS_PATH
+              value: /opt/dashboard/config
+          resources:
+            {{- toYaml .Values.frontend.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.frontend.securityContext.container | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /opt/dashboard/config
+              readOnly: true
+            - name: timeseries-lod
+              mountPath: /opt/dashboard/lod-workdir
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "holoviz.fullname" . }}-config
+        - name: timeseries-lod
+          persistentVolumeClaim:
+            claimName: {{ required "timeseriesLod.existingClaim is required" .Values.timeseriesLod.existingClaim | quote }}
+{{- end }}

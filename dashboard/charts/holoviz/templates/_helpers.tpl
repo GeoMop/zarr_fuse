@@ -57,3 +57,11 @@ zarr-fuse-{{ .Release.Name }}.dyn.cloud.e-infra.cz
 {{- define "holoviz.s3SecretName" -}}
 {{- default (printf "%s-s3" (include "holoviz.fullname" .)) .Values.frontend.s3.existingSecret }}
 {{- end }}
+
+{{- define "holoviz.lodWorkdir" -}}
+{{- $generation := .Values.timeseriesLod.generation -}}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,29}[a-z0-9])?$" $generation) -}}
+{{- fail "timeseriesLod.generation must be a short lowercase directory name" -}}
+{{- end -}}
+{{- printf "/opt/dashboard/lod-workdir/%s" $generation -}}
+{{- end }}

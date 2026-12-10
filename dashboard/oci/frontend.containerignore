@@ -1,0 +1,9 @@
+.git
+.aws
+**/.env
+**/.env.*
+**/workdir
+**/workdir/**
+**/*.zarr
+**/*.zarr/**
+**/*.zarr.zip

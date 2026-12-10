@@ -66,6 +66,16 @@ frontend:
       seccompProfile:
         type: RuntimeDefault
 
+timeseriesLod:
+  enabled: false
+  existingClaim: ""
+  generation: v1
+  job:
+    enabled: false
+    sourceSecret: ""
+    view: bukov_endpoint
+    group: /bukov
+
 ingress:
   className: "nginx"
   annotations:
