@@ -12,6 +12,8 @@ from holoviews import streams
 from dashboard import profiling
 from dashboard.config import _resolve_fields_for_group_raw
 from dashboard.debug_log import debug
+from dashboard.timeseries_loader import TimeseriesLoader, configured_lod_path
+from dashboard.timeseries_lod_views import PaneWindow, visible_bounds
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +28,17 @@ class MapClickOperation:
     def active(self) -> bool:
         """Whether a map read owns the click guard."""
         return self.active_generation is not None
+
+
+def _fetch_site_figure(client, view_name, group_path, *, variable, entity_index, lat, lon):
+    reader = (
+        client.get_timeseries_site_metadata
+        if configured_lod_path(group_path, variable) is not None
+        else client.get_timeseries_data
+    )
+    return reader(
+        view_name, group_path=group_path, variable=variable, entity_index=entity_index, lat=lat, lon=lon,
+    )
 
 
 @profiling.timed("fill_registered_site", mode="stage")
@@ -44,8 +57,8 @@ def fetch_registered_site_payload(
     """
     if not variable:
         return None
-    figure = client.get_timeseries_data(
-        view_name,
+    figure = _fetch_site_figure(
+        client, view_name,
         group_path=group_path,
         lat=0.0,
         lon=0.0,
@@ -182,8 +195,8 @@ def fetch_default_site_figure(
 ) -> dict:
     """Read the default site's data using the usual map-based selection rule."""
     lat, lon, marker = _default_coords(map_state, default_site_name)
-    return client.get_timeseries_data(
-        view_name, group_path=group_path, variable=variable, lat=lat, lon=lon,
+    return _fetch_site_figure(
+        client, view_name, group_path=group_path, variable=variable, lat=lat, lon=lon,
         entity_index=marker.get("entity_index") if marker is not None else None,
     )
 
@@ -201,6 +214,7 @@ def build_timeseries_views(
     map_click_failure=None,
     initial_site: dict | None = None,
     variable_metadata: dict | None = None,
+    pane_windows: list[PaneWindow] | None = None,
 ):
     """Build the linked time-series views and their site-selection callbacks."""
     if map_click_client is None:
@@ -299,8 +313,8 @@ def build_timeseries_views(
             return None
         marker_entity_index = marker_meta.get("entity_index") if isinstance(marker_meta, dict) else None
         selected_entity_index = marker_entity_index
-        fig = data.client.get_timeseries_data(
-            data.view_name,
+        fig = _fetch_site_figure(
+            data.client, data.view_name,
             group_path=data.group_path,
             lat=lat,
             lon=lon,
@@ -575,6 +589,90 @@ def build_timeseries_views(
     # key changes the marker window re-anchors to xlim, and a live x_range is
     # only adopted when it differs from the stored baseline (a real pan/zoom).
 
+    lod_path = configured_lod_path(data.group_path, data.display_variable)
+    windowed = {}
+    if lod_path is not None:
+        generation = map_click_generation()
+        context = (data.view_name, data.group_path, data.display_variable)
+        for name in ("left", "mid", "right"):
+            loader = TimeseriesLoader(data.client, *context, lod_path)
+            windowed[name] = PaneWindow(
+                pn.state.curdoc, loader, raw_only=name != "left",
+                is_current=lambda: generation == map_click_generation()
+                and context == (data.view_name, data.group_path, data.display_variable),
+            )
+        if pane_windows is not None:
+            pane_windows.extend(windowed.values())
+    view_ranges = {}
+
+    def draw_window(view, x_range, times, center, selected):
+        full = (times[0], times[-1])
+        span = {"mid": mid_span, "right": right_span}.get(view)
+        home = full if span is None else clamp_range(center, span, times)
+        bounds = visible_bounds(x_range, full)
+        key = (selection_state.version, center)
+        previous_key, previous_report, visible = view_ranges.get(view, (None, None, home))
+        if key != previous_key:
+            visible = home
+        elif bounds is not None and bounds != previous_report and (span is None or bounds[1] - bounds[0] <= span):
+            visible = bounds
+        view_ranges[view] = (key, bounds, visible)
+        sites = {site["entity_index"]: site for site in selection_state.sites if len(site["times"])}
+        result = windowed[view].request(visible, tuple(pair for pair in selected if pair[0] in sites))
+        curves, extents = [], []
+        marker_times = pd.date_range(*visible, periods=5)
+        colors = getattr(selection_state, "_col_colors", {})
+        shapes = getattr(selection_state, "_row_shapes", {})
+        for (entity, depth), (index, values) in result.traces.items():
+            site = sites[entity]
+            depth_value = site["depths"][depth]
+            site_id = site["site_id"]
+            label = f"{site_id} @ {depth_value:.2f}"
+            row, col = (site_id, depth_value) if selection_state.row_dim == "entity" else (depth_value, site_id)
+            color = colors.get(str(col), "#000000")
+            index = index.tz_localize(None)
+            values = np.where(np.isfinite(values), values, np.nan)
+            curves.append(hv.Curve(pd.DataFrame({time_dim: index, y_axis_label: values}),
+                                   time_dim, y_axis_label, label=label).opts(color=color))
+            if len(values):
+                markers = np.interp(marker_times.as_unit("ns").asi8, index.as_unit("ns").asi8,
+                                    values, left=np.nan, right=np.nan)
+                curves.append(hv.Scatter((marker_times, markers), time_dim, y_axis_label,
+                                         label=label).opts(color=color, marker=shapes.get(str(row), "circle"), size=8))
+                in_view = (index >= visible[0]) & (index <= visible[1]) & np.isfinite(values)
+                if in_view.any():
+                    extents.extend((values[in_view].min(), values[in_view].max()))
+        if not curves:
+            curves.append(hv.Curve(pd.DataFrame({time_dim: pd.to_datetime([]), y_axis_label: []}),
+                                   time_dim, y_axis_label))
+        overlay = hv.Overlay(curves) * hv.VLine(center).opts(color="red", line_width=2)
+
+        def keep_viewport(plot, element):
+            axis = plot.state.x_range
+            axis.start, axis.end = visible
+            axis.bounds = full
+            axis.reset_start, axis.reset_end = home
+            if span is not None:
+                axis.max_interval = int(span.total_seconds() * 1000)
+            for axis in plot.state.axis:
+                axis.major_label_text_color = "#000000"
+                axis.axis_label_text_color = "#000000"
+                axis.axis_line_alpha = axis.major_tick_line_alpha = axis.minor_tick_line_alpha = 0
+
+        hooks = [keep_viewport]
+        if extents:
+            low, high = min(extents), max(extents)
+            padding = (high - low) * 0.1 or 1.0
+            hooks.append(_make_yrange_hook((low - padding, high + padding)))
+        n_sites = len(sites)
+        site_label = "1 site" if n_sites == 1 else f"{n_sites} sites"
+        status = f" ? {result.status}" if result.status else ""
+        return overlay.opts(
+            responsive=True, title=f"{metric_label} over Time ({site_label}){status}",
+            tools=["hover", "xwheel_zoom", "xpan", "tap", "reset"], active_tools=["xwheel_zoom", "xpan"],
+            show_legend=False, framewise=True, hooks=hooks,
+        )
+
     def create_timeseries_view(center=None, view="left", x_range=None, **_):
         nonlocal _center_time
         nonlocal _left_ylim_cache, _left_ylim_version
@@ -594,6 +692,8 @@ def build_timeseries_views(
                 None,
             )
             if times is None or len(times) == 0:
+                if view in windowed:
+                    windowed[view].request((pd.Timestamp(0), pd.Timestamp(0)), ())
                 empty_df = pd.DataFrame({time_dim: pd.to_datetime([]), y_axis_label: []})
                 return hv.Overlay([hv.Curve(empty_df, time_dim, y_axis_label)])
 
@@ -602,6 +702,8 @@ def build_timeseries_views(
             elif _center_time is None:
                 _center_time = times.min() + 0.95 * (times.max() - times.min())
             center_time = _center_time
+            if view in windowed:
+                return draw_window(view, x_range, times, center_time, selected_combos)
 
             if view == "left":
                 xlim = (times.min(), times.max())
@@ -689,44 +791,20 @@ def build_timeseries_views(
             hooks=hooks,
         )
 
-    line_left = hv.DynamicMap(
-        lambda center=None, x_range=None, **kwargs: create_timeseries_view(
-            center=center, view="left", x_range=x_range
-        ),
-        streams=[
-            streams.Params(selection_state, parameters=["version"]),
-            left_tap,
-            center_stream,
-            borehole_stream,
-            left_range_x,
-        ],
-    )
+    def make_view(name, tap, x_stream):
+        selection = streams.Params(selection_state, parameters=["version"])
+        event_streams = [selection, tap, center_stream, borehole_stream, x_stream]
+        if name in windowed:
+            windowed[name].selection_stream = selection
+            event_streams.append(windowed[name].changed)
+        return hv.DynamicMap(
+            lambda center=None, x_range=None, **_: create_timeseries_view(center, name, x_range),
+            streams=event_streams,
+        )
 
-    line_mid = hv.DynamicMap(
-        lambda center=None, x_range=None, **kwargs: create_timeseries_view(
-            center=center, view="mid", x_range=x_range
-        ),
-        streams=[
-            streams.Params(selection_state, parameters=["version"]),
-            mid_tap,
-            center_stream,
-            borehole_stream,
-            mid_range_x,
-        ],
-    )
-
-    line_right = hv.DynamicMap(
-        lambda center=None, x_range=None, **kwargs: create_timeseries_view(
-            center=center, view="right", x_range=x_range
-        ),
-        streams=[
-            streams.Params(selection_state, parameters=["version"]),
-            right_tap,
-            center_stream,
-            borehole_stream,
-            right_range_x,
-        ],
-    )
+    line_left = make_view("left", left_tap, left_range_x)
+    line_mid = make_view("mid", mid_tap, mid_range_x)
+    line_right = make_view("right", right_tap, right_range_x)
 
     def _apply_registered_site(entity_index, payload):
         """Apply one fetched payload to the registered selection row."""

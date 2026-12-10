@@ -177,7 +177,15 @@ def _build_dashboard(
     """Create the shell and return the callback that fills its panes."""
     print(f"[session] build_dashboard started session_id={session_id}", flush=True)
 
+    pane_windows = []
+
+    def retire_pane_windows(*, session_destroyed=False):
+        for controller in pane_windows:
+            controller.close(session_destroyed=session_destroyed)
+        pane_windows.clear()
+
     def _on_session_destroyed(session_context):
+        retire_pane_windows(session_destroyed=True)
         # Finish startup if the session closes before population does.
         load_op.finish(status="error")
         sid = session_context.id if session_context is not None else session_id
@@ -288,6 +296,7 @@ def _build_dashboard(
     def _invalidate_requests() -> None:
         """Retire site loads before changing the request context."""
         nonlocal _map_click_generation
+        retire_pane_windows()
         _map_click_generation += 1
         if variable_switch_task is not None:
             variable_switch_task.cancel()
@@ -624,7 +633,7 @@ def _build_dashboard(
 
     top_left = _placeholder_root("stretch_both", "Loading map view...")
     top_right = _placeholder_root("stretch_both", "Loading plot selection...")
-    bottom_left = _placeholder_root("stretch_both", "Loading year timeseries...")
+    bottom_left = _placeholder_root("stretch_both", "Loading full-range time series...")
     bottom_mid = _placeholder_root("stretch_both", "Loading month timeseries...")
     bottom_right = _placeholder_root("stretch_both", "Loading day timeseries...")
 
@@ -651,6 +660,7 @@ def _build_dashboard(
                 map_click_generation=_map_click_generation_value,
                 map_click_failure=_show_refresh_error,
                 variable_metadata=variable_metadata,
+                pane_windows=pane_windows,
             )
 
             map_handlers["on_map_tap"] = new_on_map_tap
@@ -918,6 +928,7 @@ def _build_dashboard(
                         map_click_generation=_map_click_generation_value,
                         map_click_failure=_show_refresh_error,
                         initial_site=initial_site,
+                        pane_windows=pane_windows,
                         variable_metadata=metadata_task.result() if metadata_task is not None else {},
                     )
                 except Exception as exc:  # noqa: BLE001 - leave the map and table visible
@@ -1034,7 +1045,7 @@ var config = {
                                 componentName: 'view',
                                 componentState: {
                                     model: '{{ embed(roots.bottom_left) }}',
-                                    title: 'Time dependent, Year scale'
+                                    title: 'Time dependent, Full Range'
                                 },
                                 isClosable: false,
                             },

@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
+from os import getenv
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +15,14 @@ from dashboard.timeseries_lod_store import locate_lod_window, open_lod_store, ti
 
 SeriesKey = tuple[int, int]
 Traces = dict[SeriesKey, tuple[pd.DatetimeIndex, np.ndarray]]
+
+
+def configured_lod_path(group: str, variable: str | None) -> Path | None:
+    """Enable the new data path only for the configured Bukov rock-temperature store."""
+    path = getenv("ZF_TIMESERIES_LOD_PATH")
+    if path and group.strip("/") == "bukov" and variable == "rock_temp":
+        return Path(path)
+    return None
 
 
 @dataclass(frozen=True)

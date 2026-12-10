@@ -474,6 +474,33 @@ class LocalClient:
         """Get cached schema and time coordinates without loading measurements."""
         return self._timeseries_group(self._timeseries_window_cache, view_name, group_path.strip("/"))
 
+    def get_timeseries_site_metadata(
+        self, view_name: str, group_path: str, *, variable: str, entity_index: int | None, lat: float, lon: float,
+    ) -> dict[str, Any]:
+        """Describe a selected site without reading its measurement history."""
+        ds, fields, times = self.get_timeseries_group(view_name, group_path)
+        array = ds[variable]
+        if not len(times) or not {fields.time, fields.entity, fields.vertical} <= set(array.dims):
+            return {"status": "error", "reason": "No time-series coordinates"}
+        if entity_index is None:
+            def coordinates(name):
+                coord = ds[name]
+                return coord.isel({dim: 0 for dim in coord.dims if dim != fields.entity}).values
+
+            distance = (coordinates(fields.lat) - lat) ** 2 + (coordinates(fields.lon) - lon) ** 2
+            entity_index = int(np.nanargmin(distance))
+        if not 0 <= entity_index < array.sizes[fields.entity]:
+            return {"status": "error", "reason": "Invalid borehole index"}
+        depths = ds[fields.vertical].values
+        return {
+            "status": "success",
+            "times": pd.to_datetime(times[[0, -1]], utc=True).tz_localize(None),
+            "borehole_index": entity_index,
+            "borehole_name": str(ds[fields.entity].isel({fields.entity: entity_index}).values.item()),
+            "depths": depths,
+            "series": [[] for _ in depths],
+        }
+
     def _timeseries_group(self, cache: _TimeseriesWindowCache, view_name: str, group_path: str):
         group_key = (view_name, group_path)
         with profiling.measure("timeseries_window.metadata"):
