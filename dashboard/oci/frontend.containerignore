@@ -1,5 +1,6 @@
 .git
 .aws
+dashboard/timeseries-lod-full-chat.md
 **/.env
 **/.env.*
 **/workdir

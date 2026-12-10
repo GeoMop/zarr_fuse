@@ -45,7 +45,7 @@ def write_lod_store(
     Timestamps are stored as UTC nanoseconds, interpreting naive times as UTC.
     The destination must be new. A failed write leaves it absent.
     """
-    destination = Path(destination)
+    destination = Path(destination).absolute()
     if destination.exists():
         raise FileExistsError(destination)
     chunk_samples = index(chunk_samples)

@@ -124,9 +124,9 @@ class TimeseriesLoader:
 
     def _read_raw(self, fields, start, end, series) -> Traces:
         view, group, variable = self.context
-        by_borehole = defaultdict(dict)
+        by_borehole = defaultdict(list)
         for borehole, depth in series:
-            by_borehole[borehole][depth] = None
+            by_borehole[borehole].append(depth)
         traces = {}
         for borehole, selected in by_borehole.items():
             depths = tuple(selected)
