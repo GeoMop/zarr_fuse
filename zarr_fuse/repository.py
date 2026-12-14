@@ -1,11 +1,12 @@
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Callable, Dict
 
 import icechunk as ic
 import yaml
 import zarr
+from zarr.errors import GroupNotFoundError
 
 from . import zarr_schema
 from .zarr_storage import (
@@ -89,32 +90,71 @@ class ZFRepository:
         Schema family, version, hash and node schemas stored in the session state,
         empty before the first commit.
         """
-        if SCHEMA_ARRAY not in zarr.open_group(session.store, mode='r'):
+        try:
+            group = zarr.open_group(session.store, mode='r')
+        except GroupNotFoundError:
+            # The initial snapshot has no root group.
+            return {}
+        if SCHEMA_ARRAY not in group:
             return {}
         return json.loads(zarr.open_array(session.store, path=SCHEMA_ARRAY, mode='r')[()])
 
     def commit_session(self, session: ic.Session, structures: Dict[str, str], message: str,
-                       metadata: Dict[str, Any] | None = None, **kwargs) -> str:
+                       metadata: Dict[str, Any] | None = None, *, rebase_with: ic.ConflictSolver | None = None,
+                       rebase_tries: int = 1000, **kwargs) -> str:
         """
         Commit the session with the schema identity in the commit metadata, kwargs go to `icechunk.Session.commit`.
         A changed schema is stored as a new schema version and its snapshot is tagged 'schema/<version>'.
+        As in `icechunk.Session.commit`, `rebase_with` rebases a session of an outdated branch state,
+        at most `rebase_tries` times, the schema record and identity are derived again over each new parent.
         Return: the snapshot ID.
         """
-        record = self.stored_schema(session)
         schema_hash = _schema_hash(structures)
-        new_schema = record.get('hash') != schema_hash
-        if new_schema:
-            record = self._new_schema_record(record, structures, schema_hash)
-            array = zarr.create_array(session.store, name=SCHEMA_ARRAY, shape=(), dtype=str, overwrite=True)
-            array[()] = json.dumps(record)
-
-        identity = {f"schema_{key}": record[key] for key in ('family', 'version', 'hash')}
-        snapshot = session.commit(message, metadata={**identity, **(metadata or {})}, **kwargs)
-        if new_schema:
-            self.ic.create_tag(SCHEMA_TAG + record['version'], snapshot)
+        while True:
+            # The record of the parent snapshot, the session can hold the record of its failed commit.
+            record = self.stored_schema(self.ic.readonly_session(snapshot_id=session.snapshot_id))
+            new_schema = record.get('hash') != schema_hash
+            if new_schema:
+                record = self._new_schema_record(session, record, structures, schema_hash)
+                # Updated in place, a rebase could keep both the deleted and the created array of an overwrite.
+                array = zarr.open_array(session.store, path=SCHEMA_ARRAY, mode='a', shape=(), dtype=str)
+                array[()] = json.dumps(record)
+            identity = {f"schema_{key}": record[key] for key in ('family', 'version', 'hash')}
+            try:
+                snapshot = session.commit(message, metadata={**identity, **(metadata or {})}, **kwargs)
+                break
+            except ic.ConflictError:
+                if rebase_with is None or rebase_tries == 0:
+                    raise
+            rebase_tries -= 1
+            session.rebase(rebase_with)
+        tag = SCHEMA_TAG + record['version']
+        # The tag of the same schema stays where another branch or a branch reset left it.
+        if new_schema and tag not in self.ic.list_tags():
+            self.ic.create_tag(tag, snapshot)
         return snapshot
 
-    def _new_schema_record(self, stored: Dict[str, Any], structures: Dict[str, str],
+    def transaction(self, update: Callable[[Node], None], message: str, *, tries: int, branch: str = 'main',
+                    metadata: Dict[str, Any] | None = None) -> str | None:
+        """
+        Apply `update` to a writable root of the branch and commit it.
+        If another commit comes first, `update` is applied again to a new root of the branch tip,
+        `tries` times in total, so it should only write prepared input to the nodes.
+        Return: the snapshot ID, None if `update` wrote nothing.
+        """
+        while True:
+            root = self.open(branch, mode='a')
+            update(root)
+            if not root.session.has_uncommitted_changes:
+                return None
+            tries -= 1
+            try:
+                return self.commit_session(root.session, root.structures, message, metadata)
+            except ic.ConflictError:
+                if tries <= 0:
+                    raise
+
+    def _new_schema_record(self, session: ic.Session, stored: Dict[str, Any], structures: Dict[str, str],
                            schema_hash: str) -> Dict[str, Any]:
         attrs = self.schema.ds.ATTRS
         family, version = attrs.get('SCHEMA_FAMILY'), attrs.get('SCHEMA_VERSION')
@@ -129,7 +169,17 @@ class ZFRepository:
                 f"Schema {family} {version} does not extend the repository schema {stored['family']} "
                 f"{stored['version']}, other family or major version needs a new repository."
             )
-        if SCHEMA_TAG + version in self.ic.list_tags():
+        missing = set(stored.get('nodes', {})) - set(structures)
+        if missing:
+            # The session was rebased over a commit adding these nodes.
+            raise ic.ConflictError(session.snapshot_id, self.ic.lookup_branch(session.branch),
+                                   f"The stored nodes {sorted(missing)} are missing in the session, "
+                                   "repeat the transaction.")
+        tag = SCHEMA_TAG + version
+        # A version belongs to the tagged schema, the stored one can be untagged after a failure before its tag.
+        if version == stored.get('version') or (
+                tag in self.ic.list_tags()
+                and self.stored_schema(self.ic.readonly_session(tag=tag))['hash'] != schema_hash):
             raise ValueError(f"The schema changed, but its version {version} is already in the repository.")
         return {'family': family, 'version': version, 'hash': schema_hash, 'nodes': structures}
 
