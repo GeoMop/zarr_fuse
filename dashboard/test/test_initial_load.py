@@ -79,7 +79,7 @@ def startup(monkeypatch):
         get_variables = lambda self, *args, **kwargs: reads.variables(self, *args, **kwargs)
         get_variable_metadata = lambda self, *args, **kwargs: reads.metadata(self, *args, **kwargs)
         get_map_data = lambda self, *args, **kwargs: reads.map(self, *args, **kwargs)
-        get_timeseries_data = lambda self, *args, **kwargs: reads.site(self, *args, **kwargs)
+        get_timeseries_site_metadata = lambda self, *args, **kwargs: reads.site(self, *args, **kwargs)
 
     path = Path("views.yaml")
     data = DashboardData("local", "/configured", "temp", Client(path))

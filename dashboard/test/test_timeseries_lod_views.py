@@ -15,9 +15,12 @@ from dashboard.timeseries_loader import TimeseriesWindow
 from dashboard.timeseries_lod_views import PaneWindow
 
 
-def build_lod_views(tmp_path, lod_source, monkeypatch):
+def build_lod_views(tmp_path, lod_source, monkeypatch, *, with_overview=True):
     loader, raw_calls = make_loader(tmp_path, lod_source)
-    monkeypatch.setenv("ZF_TIMESERIES_LOD_PATH", str(loader.path))
+    if with_overview:
+        monkeypatch.setenv("ZF_TIMESERIES_LOD_PATH", str(loader.path))
+    else:
+        monkeypatch.delenv("ZF_TIMESERIES_LOD_PATH", raising=False)
     client = loader.client
     client.get_timeseries_site_metadata = LocalClient.get_timeseries_site_metadata.__get__(client)
     client.get_view = lambda _: {
@@ -33,6 +36,32 @@ def build_lod_views(tmp_path, lod_source, monkeypatch):
     controllers = []
     views = build_timeseries_views(data, {}, state, pane_windows=controllers, variable_metadata={})
     return views, controllers, raw_calls
+
+
+def test_without_overview_full_and_month_report_missing_while_day_reads(tmp_path, lod_source, monkeypatch):
+    """The plots still use windowed reads when an overview path is absent."""
+    views, controllers, raw_calls = build_lod_views(tmp_path, lod_source, monkeypatch, with_overview=False)
+    try:
+        plots = []
+        for view, controller in zip(views[:3], controllers, strict=True):
+            controller.loader.point_budget = 8
+            plots.append(hv.renderer("bokeh").get_plot(view))
+        for plot, controller in zip(plots[:2], controllers[:2], strict=True):
+            result = controller.loaded[1]
+            assert "Overview unavailable" in result.status and not result.traces
+            assert plot.state.title.text == result.status
+        assert controllers[2].loaded[1].traces
+        assert len(raw_calls) == 1
+
+        times = lod_source[0].tz_localize(None)
+        month_range = next(stream for stream in views[1].streams if isinstance(stream, streams.RangeX))
+        month_range.event(x_range=(times[51], times[55]))
+        month = controllers[1].loaded[1]
+        assert month.level == 0 and month.traces and not month.status
+        assert len(raw_calls) == 2
+    finally:
+        for controller in controllers:
+            controller.close()
 
 
 def test_full_range_uses_lod_then_raw_on_zoom(tmp_path, lod_source, monkeypatch):

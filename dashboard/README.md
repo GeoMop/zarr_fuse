@@ -227,7 +227,8 @@ $env:ZF_TIMESERIES_LOD_PATH = Join-Path $lodWorkdir 'timeseries-overviews/rock_t
 Open `http://localhost:5006`, choose `rock_temp`, and select a borehole. Full Range and Month use precomputed
 points when more than 1,200 source timestamps are visible per trace. Zooming into a smaller window shows
 original measurements. Day always uses original measurements. A coarsest level can exceed the point budget
-when preserving real missing-data gaps. Unset `ZF_TIMESERIES_LOD_PATH` to use the default dashboard reader.
+when preserving real missing-data gaps. If the overview is missing, Full Range and Month report that it is
+unavailable for wide windows. Narrow windows and Day still read from the original source.
 
 The generator reads the original measurement chunks once per generation and writes a private Zarr directory.
 It runs as a separate command. Choose a new work directory to regenerate after adding data or correcting

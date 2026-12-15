@@ -67,7 +67,6 @@ frontend:
         type: RuntimeDefault
 
 timeseriesLod:
-  enabled: false
   existingClaim: ""
   generation: v1
   job:

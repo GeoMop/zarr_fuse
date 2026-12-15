@@ -31,10 +31,10 @@ spec:
         {{- with .Values.frontend.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-        {{- if .Values.timeseriesLod.enabled }}
+        {{- if .Values.timeseriesLod.existingClaim }}
         - name: timeseries-lod
           persistentVolumeClaim:
-            claimName: {{ required "timeseriesLod.existingClaim is required" .Values.timeseriesLod.existingClaim | quote }}
+            claimName: {{ .Values.timeseriesLod.existingClaim | quote }}
         {{- end }}
       containers:
         - name: frontend
@@ -55,7 +55,7 @@ spec:
               value: /home
             - name: MPLCONFIGDIR
               value: /home/app/.config/matplotlib
-            {{- if .Values.timeseriesLod.enabled }}
+            {{- if .Values.timeseriesLod.existingClaim }}
             - name: ZF_TIMESERIES_LOD_PATH
               value: {{ printf "%s/timeseries-overviews/rock_temp.zarr" (include "holoviz.lodWorkdir" .) | quote }}
             {{- end }}
@@ -79,7 +79,7 @@ spec:
             {{- with .Values.frontend.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-            {{- if .Values.timeseriesLod.enabled }}
+            {{- if .Values.timeseriesLod.existingClaim }}
             - name: timeseries-lod
               mountPath: /opt/dashboard/lod-workdir
               readOnly: true

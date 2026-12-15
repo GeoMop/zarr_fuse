@@ -17,12 +17,10 @@ SeriesKey = tuple[int, int]
 Traces = dict[SeriesKey, tuple[pd.DatetimeIndex, np.ndarray]]
 
 
-def configured_lod_path(group: str, variable: str | None) -> Path | None:
-    """Enable the new data path only for the configured Bukov rock-temperature store."""
+def configured_overview_path() -> Path | None:
+    """Return the location of the precomputed overview, when one is configured."""
     path = getenv("ZF_TIMESERIES_LOD_PATH")
-    if path and group.strip("/") == "bukov" and variable == "rock_temp":
-        return Path(path)
-    return None
+    return Path(path) if path else None
 
 
 @dataclass(frozen=True)
@@ -36,7 +34,7 @@ class TimeseriesLoader:
     """Use raw values when bounded, otherwise consult a matching local LOD store."""
 
     def __init__(
-        self, client: LocalClient, view: str, group: str, variable: str, path: Path,
+        self, client: LocalClient, view: str, group: str, variable: str, path: Path | None,
         *, point_budget: int = 1200,
     ) -> None:
         self.client = client
@@ -50,7 +48,7 @@ class TimeseriesLoader:
         if self._overview_checked:
             return self._overview
         self._overview_checked = True
-        if not self.path.is_dir():
+        if self.path is None or not self.path.is_dir():
             return None
         try:
             overview = open_lod_store(self.path)
@@ -81,18 +79,20 @@ class TimeseriesLoader:
             raise ValueError("Window requires valid timestamps with start at or before end")
         view, group, _ = self.context
         dataset, fields, times = self.client.get_timeseries_group(view, group)
+        if raw_only:
+            return TimeseriesWindow(self._read_raw(fields, start, end, series))
         ticks = times.as_unit("ns").asi8
         count = np.searchsorted(ticks, end.value, side="right") - np.searchsorted(ticks, start.value)
-        if count <= self.point_budget or raw_only:
+        if count <= self.point_budget:
             return TimeseriesWindow(self._read_raw(fields, start, end, series))
 
         overview = self._open_matching_overview(dataset, fields, times)
         if overview is None or not overview.attrs["level_count"]:
-            return TimeseriesWindow({}, status="Overview unavailable. Zoom in for measurements.")
+            return TimeseriesWindow({}, status="Overview unavailable. Zoom in.")
         try:
             return self._read_lod(overview, start, end, series)
         except (OSError, ValueError, KeyError, zarr.errors.GroupNotFoundError):
-            return TimeseriesWindow({}, status="Overview unavailable. Zoom in for measurements.")
+            return TimeseriesWindow({}, status="Overview unavailable. Zoom in.")
 
     def _read_lod(self, overview, start, end, series) -> TimeseriesWindow:
         coarsest = overview.attrs["level_count"]

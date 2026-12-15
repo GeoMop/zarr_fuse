@@ -77,7 +77,7 @@ class _BackgroundClient:
         self.max_active = 0
         self._lock = threading.Lock()
 
-    def get_timeseries_data(
+    def get_timeseries_site_metadata(
         self,
         view_name: str,
         group_path: str,

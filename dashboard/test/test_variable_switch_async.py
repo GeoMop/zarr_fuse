@@ -275,10 +275,10 @@ def _build_dashboard(monkeypatch, fetch, *, real_map_clicks: bool = False, metad
     def fake_local_client(views_path):
         client = SimpleNamespace(views_path=Path(views_path))
         if real_map_clicks:
-            def get_timeseries_data(view_name, *, group_path, lat, lon, variable, entity_index):
+            def get_timeseries_site_metadata(view_name, *, group_path, lat, lon, variable, entity_index):
                 return fetch(client, view_name, group_path, variable, entity_index)
 
-            client.get_timeseries_data = get_timeseries_data
+            client.get_timeseries_site_metadata = get_timeseries_site_metadata
         captured["clients"].append(client)
         return client
 

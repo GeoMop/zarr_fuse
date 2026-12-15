@@ -11,8 +11,7 @@ from holoviews import streams
 
 from dashboard import profiling
 from dashboard.config import _resolve_fields_for_group_raw
-from dashboard.debug_log import debug
-from dashboard.timeseries_loader import TimeseriesLoader, configured_lod_path
+from dashboard.timeseries_loader import TimeseriesLoader, configured_overview_path
 from dashboard.timeseries_lod_views import PaneWindow, visible_bounds
 
 logger = logging.getLogger(__name__)
@@ -28,17 +27,6 @@ class MapClickOperation:
     def active(self) -> bool:
         """Whether a map read owns the click guard."""
         return self.active_generation is not None
-
-
-def _fetch_site_figure(client, view_name, group_path, *, variable, entity_index, lat, lon):
-    reader = (
-        client.get_timeseries_site_metadata
-        if configured_lod_path(group_path, variable) is not None
-        else client.get_timeseries_data
-    )
-    return reader(
-        view_name, group_path=group_path, variable=variable, entity_index=entity_index, lat=lat, lon=lon,
-    )
 
 
 @profiling.timed("fill_registered_site", mode="stage")
@@ -57,8 +45,8 @@ def fetch_registered_site_payload(
     """
     if not variable:
         return None
-    figure = _fetch_site_figure(
-        client, view_name,
+    figure = client.get_timeseries_site_metadata(
+        view_name,
         group_path=group_path,
         lat=0.0,
         lon=0.0,
@@ -66,7 +54,6 @@ def fetch_registered_site_payload(
         entity_index=int(entity_index),
     )
     if figure.get("status") == "error":
-        reason = figure.get("reason", "Failed to load timeseries")
         profiling.count("fill_registered_site.error")
         return None
 
@@ -89,52 +76,6 @@ def fetch_registered_site_payload(
         "times": times,
         "depths": depths,
     }
-
-
-def _resolve_marker_window(x_range, xlim, times):
-    """Resolve the (start, end) marker window for a timeseries view.
-
-    The marker window is the *intersection* of the view-specific ``xlim``
-    with the live ``x_range`` (the visible window reported by the ``RangeX``
-    stream after pan/zoom), clamped to the data bounds.
-
-    Intersecting instead of preferring the live range keeps the markers inside
-    the window the plot shows: on the initial render the plot range is
-    auto-computed from the whole series, and following it would spread the
-    markers over the entire data range, leaving them outside the narrower
-    month/day windows and therefore invisible.
-
-    When the live range does not overlap ``xlim`` at all (the user panned
-    outside the window) the live range is used as-is, so the markers stay
-    visible where the user is looking.  Returns ``None`` when no usable
-    window can be derived.
-    """
-    if times is None or len(times) == 0:
-        return None
-    live = None
-    if x_range is not None and len(x_range) == 2:
-        try:
-            if not pd.isna(x_range[0]) and not pd.isna(x_range[1]):
-                live = (pd.Timestamp(x_range[0]), pd.Timestamp(x_range[1]))
-        except (TypeError, ValueError):
-            live = None
-    if live is None:
-        if xlim is None:
-            return None
-        start, end = xlim[0], xlim[1]
-    else:
-        start, end = live
-        if xlim is not None:
-            overlap_start = max(start, xlim[0])
-            overlap_end = min(end, xlim[1])
-            if overlap_end > overlap_start:
-                start, end = overlap_start, overlap_end
-    min_t, max_t = times.min(), times.max()
-    start = max(start, min_t)
-    end = min(end, max_t)
-    if not end > start:
-        return None
-    return (start, end)
 
 
 def _resolve_tap_targets(x, y, clusters, all_meta, nearest_idx, min_dist, threshold_deg):
@@ -195,8 +136,8 @@ def fetch_default_site_figure(
 ) -> dict:
     """Read the default site's data using the usual map-based selection rule."""
     lat, lon, marker = _default_coords(map_state, default_site_name)
-    return _fetch_site_figure(
-        client, view_name, group_path=group_path, variable=variable, lat=lat, lon=lon,
+    return client.get_timeseries_site_metadata(
+        view_name, group_path=group_path, variable=variable, lat=lat, lon=lon,
         entity_index=marker.get("entity_index") if marker is not None else None,
     )
 
@@ -255,7 +196,6 @@ def build_timeseries_views(
     def _apply_site_figure(fig: dict) -> int | None:
         """Apply a fetched time-series figure to the selection on the document thread."""
         if fig.get("status") == "error":
-            reason = fig.get("reason", "Failed to load timeseries")
             profiling.count("fetch_timeseries.error")
             return None
 
@@ -313,8 +253,8 @@ def build_timeseries_views(
             return None
         marker_entity_index = marker_meta.get("entity_index") if isinstance(marker_meta, dict) else None
         selected_entity_index = marker_entity_index
-        fig = _fetch_site_figure(
-            data.client, data.view_name,
+        fig = data.client.get_timeseries_site_metadata(
+            data.view_name,
             group_path=data.group_path,
             lat=lat,
             lon=lon,
@@ -322,160 +262,6 @@ def build_timeseries_views(
             entity_index=selected_entity_index,
         )
         return _apply_site_figure(fig)
-
-    def build_timeseries_overlay(view="left"):
-        max_points = 5000 if view == "left" else None
-        if selection_state is None:
-            empty_df = pd.DataFrame({time_dim: pd.to_datetime([]), y_axis_label: []})
-            return hv.Overlay([hv.Curve(empty_df, time_dim, y_axis_label)])
-        selected_combos = selection_state.get_selected_combinations()
-        if not selected_combos or not selection_state.sites:
-            empty_df = pd.DataFrame({time_dim: pd.to_datetime([]), y_axis_label: []})
-            return hv.Overlay([hv.Curve(empty_df, time_dim, y_axis_label)])
-
-        site_lookup = {s["entity_index"]: s for s in selection_state.sites}
-        cache = _left_curves if view == "left" else _full_curves
-        meta_cache = _left_meta if view == "left" else _full_meta
-        selected_set = set(selected_combos)
-
-        for key in list(cache):
-            entity_idx, depth_idx = key
-            site = site_lookup.get(entity_idx)
-            if (
-                key not in selected_set
-                or site is None
-                or depth_idx >= len(site["series"])
-                or len(site["series"][depth_idx]) == 0
-            ):
-                del cache[key]
-                meta_cache.pop(key, None)
-
-        times = next(
-            (s["times"] for s in selection_state.sites if len(s["times"]) > 0),
-            None,
-        )
-        if times is None or len(times) == 0:
-            empty_df = pd.DataFrame({time_dim: pd.to_datetime([]), y_axis_label: []})
-            return hv.Overlay([hv.Curve(empty_df, time_dim, y_axis_label)])
-
-        n_times = len(times)
-        if max_points is not None and n_times > max_points:
-            step = n_times // max_points
-            ds_times = times[::step]
-        else:
-            ds_times = times
-
-        row_shapes = getattr(selection_state, "_row_shapes", {})
-        col_colors = getattr(selection_state, "_col_colors", {})
-
-        row_dim = selection_state.row_dim
-        col_dim = selection_state.col_dim
-
-        # Build only new / changed combos
-        for entity_idx, depth_idx in selected_combos:
-            key = (entity_idx, depth_idx)
-            site = site_lookup.get(entity_idx)
-            if (
-                site is None
-                or depth_idx >= len(site["series"])
-                or len(site["series"][depth_idx]) == 0
-            ):
-                debug(
-                    "[timeseries] SKIP combo entity=%s depth_idx=%s: no usable series",
-                    entity_idx,
-                    depth_idx,
-                )
-                continue
-            depths_arr = np.asarray(site["depths"]).ravel()
-            depth_val = depths_arr[depth_idx] if depth_idx < len(depths_arr) else depth_idx
-            site_id = site["site_id"]
-            label = f"{site_id} @ {depth_val:.2f}"
-
-            row_key = site_id if row_dim == "entity" else depth_val
-            col_key = depth_val if col_dim == "vertical" else site_id
-            shape = row_shapes.get(str(row_key), "circle")
-            color = col_colors.get(str(col_key), "#000000")
-            meta = (shape, color)
-
-            if key not in cache or meta_cache.get(key) != meta:
-                series_vals = site["series"][depth_idx]
-                if max_points is not None and n_times > max_points:
-                    local_vals = series_vals[::step]
-                else:
-                    local_vals = series_vals
-
-                # Curve (solid line)
-                curve_df = pd.DataFrame({
-                    time_dim: ds_times,
-                    y_axis_label: local_vals,
-                })
-                curve = hv.Curve(curve_df, time_dim, y_axis_label, label=label).opts(
-                    color=color,
-                )
-                cache[key] = curve
-                meta_cache[key] = meta
-
-        if not cache:
-            debug("[timeseries] No curves generated — returning empty overlay")
-            empty_df = pd.DataFrame({time_dim: pd.to_datetime([]), y_axis_label: []})
-            return hv.Overlay([hv.Curve(empty_df, time_dim, y_axis_label)])
-
-        debug("[timeseries] Returning overlay with %s curves", len(cache))
-        return hv.Overlay(list(cache.values()))
-
-    def build_marker_overlay(view="left", x_range=None, xlim=None):
-        n_markers = 5
-
-        selected_combos = selection_state.get_selected_combinations()
-
-        site_lookup = {s["entity_index"]: s for s in selection_state.sites}
-        times = next(
-            (s["times"] for s in selection_state.sites if len(s["times"]) > 0),
-            None,
-        )
-
-        window = _resolve_marker_window(x_range, xlim, times)
-        if window is None:
-            return hv.Overlay([])
-        marker_times = pd.date_range(start=window[0], end=window[1], periods=n_markers)
-
-        row_shapes = getattr(selection_state, "_row_shapes", {})
-        col_colors = getattr(selection_state, "_col_colors", {})
-        row_dim = selection_state.row_dim
-        col_dim = selection_state.col_dim
-
-        times_ns = np.array(times, dtype="datetime64[ns]").astype("int64")
-        marker_times_ns = np.array(marker_times, dtype="datetime64[ns]").astype("int64")
-
-        scatters = []
-        for entity_idx, depth_idx in selected_combos:
-            site = site_lookup.get(entity_idx)
-            if site is None or depth_idx >= len(site["series"]):
-                continue
-            depths_arr = np.asarray(site["depths"]).ravel()
-            depth_val = depths_arr[depth_idx] if depth_idx < len(depths_arr) else depth_idx
-            site_id = site["site_id"]
-            label = f"{site_id} @ {depth_val:.2f}"
-
-            row_key = site_id if row_dim == "entity" else depth_val
-            col_key = depth_val if col_dim == "vertical" else site_id
-            shape = row_shapes.get(str(row_key), "circle")
-            color = col_colors.get(str(col_key), "#000000")
-
-            series_vals = site["series"][depth_idx]
-            marker_y = np.interp(marker_times_ns, times_ns, series_vals)
-            marker_df = pd.DataFrame({
-                time_dim: marker_times,
-                y_axis_label: marker_y,
-            })
-            scatter = hv.Scatter(marker_df, time_dim, y_axis_label, label=label).opts(
-                color=color,
-                marker=shape,
-                size=8,
-            )
-            scatters.append(scatter)
-
-        return hv.Overlay(scatters)
 
     def clamp_range(center, span, times):
         if len(times) == 0:
@@ -532,77 +318,28 @@ def build_timeseries_views(
             plot.state.y_range.end = ylim[1]
         return _hook
 
-    def _make_xrange_hook(xlim, bounds=None, max_interval_ms=None):
-        def _hook(plot, element):
-            plot.state.x_range.start = xlim[0]
-            plot.state.x_range.end = xlim[1]
-            plot.state.x_range.reset_start = xlim[0]
-            plot.state.x_range.reset_end = xlim[1]
-            if bounds is not None:
-                plot.state.x_range.bounds = bounds
-            if max_interval_ms is not None:
-                plot.state.x_range.max_interval = max_interval_ms
-        return _hook
-
     left_tap.param.watch(update_center_from_tap, ["x"])
     mid_tap.param.watch(update_center_from_tap, ["x"])
     right_tap.param.watch(update_center_from_tap, ["x"])
 
-    def _compute_ylim(times, selected_combos, xlim):
-        if selection_state is None or len(times) == 0 or not selected_combos:
-            return None
-        mask = (times >= xlim[0]) & (times <= xlim[1])
-        visible = np.where(mask)[0]
-        if len(visible) == 0:
-            return None
-        values = []
-        site_lookup = {s["entity_index"]: s for s in selection_state.sites}
-        for entity_idx, depth_idx in selected_combos:
-            site = site_lookup.get(entity_idx)
-            if site is None or depth_idx >= len(site["series"]):
-                continue
-            vals = site["series"][depth_idx][visible]
-            values.extend(vals[np.isfinite(vals)])
-        if not values:
-            return None
-        ymin, ymax = float(np.min(values)), float(np.max(values))
-        padding = (ymax - ymin) * 0.1 or 1.0
-        return (ymin - padding, ymax + padding)
+    generation = map_click_generation()
+    context = (data.view_name, data.group_path, data.display_variable)
+    lod_path = configured_overview_path()
 
-    _left_ylim_cache = None
-    _left_ylim_version = None
-    _mid_ylim_cache = None
-    _mid_ylim_key = None
-    _right_ylim_cache = None
-    _right_ylim_key = None
-    _overlay_cache = {}
-    _overlay_version = None
-    _left_curves: dict[tuple[int, int], hv.Overlay] = {}
-    _left_meta: dict[tuple[int, int], tuple[str, str]] = {}
-    _full_curves: dict[tuple[int, int], hv.Overlay] = {}
-    _full_meta: dict[tuple[int, int], tuple[str, str]] = {}
-    _left_reset_key = [None]  # (version, center) tuple per view
-    _mid_reset_key = [None]
-    _right_reset_key = [None]
-    _marker_state = {"left": [None, None], "mid": [None, None], "right": [None, None]}
-    # [last_key, last_adopted_x_range] per view: when the (version, center)
-    # key changes the marker window re-anchors to xlim, and a live x_range is
-    # only adopted when it differs from the stored baseline (a real pan/zoom).
+    def is_current() -> bool:
+        return generation == map_click_generation() and context == (
+            data.view_name, data.group_path, data.display_variable,
+        )
 
-    lod_path = configured_lod_path(data.group_path, data.display_variable)
-    windowed = {}
-    if lod_path is not None:
-        generation = map_click_generation()
-        context = (data.view_name, data.group_path, data.display_variable)
-        for name in ("left", "mid", "right"):
-            loader = TimeseriesLoader(data.client, *context, lod_path)
-            windowed[name] = PaneWindow(
-                pn.state.curdoc, loader, raw_only=name == "right",
-                is_current=lambda: generation == map_click_generation()
-                and context == (data.view_name, data.group_path, data.display_variable),
-            )
-        if pane_windows is not None:
-            pane_windows.extend(windowed.values())
+    windowed = {
+        name: PaneWindow(
+            pn.state.curdoc, TimeseriesLoader(data.client, *context, lod_path),
+            raw_only=name == "right", is_current=is_current,
+        )
+        for name in ("left", "mid", "right")
+    }
+    if pane_windows is not None:
+        pane_windows.extend(windowed.values())
     view_ranges = {}
 
     def draw_window(view, x_range, times, center, selected):
@@ -666,20 +403,14 @@ def build_timeseries_views(
             hooks.append(_make_yrange_hook((low - padding, high + padding)))
         n_sites = len(sites)
         site_label = "1 site" if n_sites == 1 else f"{n_sites} sites"
-        status = f" ? {result.status}" if result.status else ""
         return overlay.opts(
-            responsive=True, title=f"{metric_label} over Time ({site_label}){status}",
+            responsive=True, title=result.status or f"{metric_label} over Time ({site_label})",
             tools=["hover", "xwheel_zoom", "xpan", "tap", "reset"], active_tools=["xwheel_zoom", "xpan"],
             show_legend=False, framewise=True, hooks=hooks,
         )
 
     def create_timeseries_view(center=None, view="left", x_range=None, **_):
         nonlocal _center_time
-        nonlocal _left_ylim_cache, _left_ylim_version
-        nonlocal _mid_ylim_cache, _mid_ylim_key
-        nonlocal _right_ylim_cache, _right_ylim_key
-        nonlocal _overlay_cache, _overlay_version
-        nonlocal _marker_state
         with profiling.measure("create_timeseries_view"):
             profiling.count("plot.redraws")
             if selection_state is None:
@@ -692,8 +423,7 @@ def build_timeseries_views(
                 None,
             )
             if times is None or len(times) == 0:
-                if view in windowed:
-                    windowed[view].request((pd.Timestamp(0), pd.Timestamp(0)), ())
+                windowed[view].request((pd.Timestamp(0), pd.Timestamp(0)), ())
                 empty_df = pd.DataFrame({time_dim: pd.to_datetime([]), y_axis_label: []})
                 return hv.Overlay([hv.Curve(empty_df, time_dim, y_axis_label)])
 
@@ -701,102 +431,13 @@ def build_timeseries_views(
                 _center_time = center
             elif _center_time is None:
                 _center_time = times.min() + 0.95 * (times.max() - times.min())
-            center_time = _center_time
-            if view in windowed:
-                return draw_window(view, x_range, times, center_time, selected_combos)
-
-            if view == "left":
-                xlim = (times.min(), times.max())
-                if _left_ylim_version != selection_state.version:
-                    _left_ylim_cache = _compute_ylim(times, selected_combos, xlim)
-                    _left_ylim_version = selection_state.version
-                ylim = _left_ylim_cache
-            elif view == "mid":
-                xlim = clamp_range(center_time, mid_span, times)
-                _mid_key = (selection_state.version, center_time)
-                if _mid_key != _mid_ylim_key:
-                    _mid_ylim_cache = _compute_ylim(times, selected_combos, xlim)
-                    _mid_ylim_key = _mid_key
-                ylim = _mid_ylim_cache
-            else:
-                xlim = clamp_range(center_time, right_span, times)
-                _right_key = (selection_state.version, center_time)
-                if _right_key != _right_ylim_key:
-                    _right_ylim_cache = _compute_ylim(times, selected_combos, xlim)
-                    _right_ylim_key = _right_key
-                ylim = _right_ylim_cache
-
-            if _overlay_version != selection_state.version:
-                with profiling.measure("ts.overlay"):
-                    _overlay_cache["left"] = build_timeseries_overlay(view="left")
-                    _overlay_cache["full"] = build_timeseries_overlay(view="full")
-                _overlay_version = selection_state.version
-            overlay = _overlay_cache["left"] if view == "left" else _overlay_cache["full"]
-            marker_window = None
-            _marker_key = (selection_state.version, center)
-            _marker_adapt = _marker_state[view]
-            if _marker_adapt[0] != _marker_key:
-                _marker_adapt[0] = _marker_key
-                _marker_adapt[1] = x_range
-            elif x_range is not None and x_range != _marker_adapt[1]:
-                _marker_adapt[1] = x_range
-                marker_window = x_range
-            with profiling.measure("ts.markers"):
-                overlay = overlay * build_marker_overlay(view=view, x_range=marker_window, xlim=xlim)
-            overlay = overlay * hv.VLine(center_time).opts(color="red", line_width=2)
-            debug(
-                "[ylim] view=%s xlim=(%s, %s) ylim=%s",
-                view,
-                xlim[0],
-                xlim[1],
-                ylim,
-            )
-            if ylim is None:
-                full_xlim = (times.min(), times.max())
-                ylim = _compute_ylim(times, selected_combos, full_xlim)
-                debug("[ylim] fallback to full range: %s", ylim)
-            full_bounds = (times.min(), times.max())
-            max_interval_ms = None
-            if view == "mid":
-                max_interval_ms = int(mid_span.total_seconds() * 1000)
-            elif view == "right":
-                max_interval_ms = int(right_span.total_seconds() * 1000)
-            hooks = []
-            _view_reset = {"left": _left_reset_key, "mid": _mid_reset_key, "right": _right_reset_key}[view]
-            current_key = (selection_state.version, center)
-            if x_range is None or _view_reset[0] != current_key:
-                hooks.append(_make_xrange_hook(xlim, bounds=full_bounds, max_interval_ms=max_interval_ms))
-                if ylim:
-                    hooks.append(_make_yrange_hook(ylim))
-                _view_reset[0] = current_key
-
-            def _apply_axis_theme(plot, element):
-                p = plot.state
-                p.axis.major_label_text_color = "#000000"
-                p.axis.axis_label_text_color = "#000000"
-                p.axis.axis_line_alpha = 0
-                p.axis.major_tick_line_alpha = 0
-                p.axis.minor_tick_line_alpha = 0
-            hooks.append(_apply_axis_theme)
-
-            n_sites = len(selection_state.sites)
-            site_label = "1 site" if n_sites == 1 else f"{n_sites} sites"
-        return overlay.opts(
-            responsive=True,
-            title=f"{metric_label} over Time ({site_label})",
-            tools=["hover", "xwheel_zoom", "xpan", "tap", "reset"],
-            active_tools=["xwheel_zoom", "xpan"],
-            show_legend=False,
-            framewise=True,
-            hooks=hooks,
-        )
+            return draw_window(view, x_range, times, _center_time, selected_combos)
 
     def make_view(name, tap, x_stream):
         selection = streams.Params(selection_state, parameters=["version"])
         event_streams = [selection, tap, center_stream, borehole_stream, x_stream]
-        if name in windowed:
-            windowed[name].selection_stream = selection
-            event_streams.append(windowed[name].changed)
+        windowed[name].selection_stream = selection
+        event_streams.append(windowed[name].changed)
         return hv.DynamicMap(
             lambda center=None, x_range=None, **_: create_timeseries_view(center, name, x_range),
             streams=event_streams,
@@ -1019,7 +660,7 @@ def build_timeseries_views(
 
         Bypasses map nearest-marker resolution (and its coordinate/threshold
         sensitivity) by passing ``marker_meta`` carrying the entity index, which
-        ``get_timeseries_data`` uses directly.  Returns the resolved
+        ``get_timeseries_site_metadata`` uses directly.  Returns the resolved
         ``entity_index`` on success or ``None`` on failure.
         """
         return _fetch_timeseries(0.0, 0.0, {"entity_index": int(entity_index)})
