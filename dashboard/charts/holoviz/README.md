@@ -53,15 +53,15 @@ The generator reads the source store and saves smaller time-series summaries to 
 private persistent volume claim. Provision the claim in the release namespace. Use a storage class that supports
 mounting the claim from the Job and frontend pods according to how the cluster schedules them.
 
-Set the GitHub repository variables `DASHBOARD_LOD_CLAIM` and `DASHBOARD_LOD_SOURCE_SECRET` to the storage claim
-and the Secret with read-only `ZF_S3_*` credentials in the development namespace. In the **HoloViz Dashboard -
-pull request** workflow, choose **Run workflow** and check **Refresh Bukov overview**. Helm runs the Job before
-the rollout and mounts the completed generation read-only in the dashboard. Regular PR runs reuse that generation.
+Set the GitHub repository variable `DASHBOARD_LOD_CLAIM` to the storage claim name in the development namespace.
+In the **HoloViz Dashboard - pull request** workflow, choose **Run workflow** and check **Refresh Bukov overview**.
+The Job uses the deployed dashboard's S3 Secret by default. Use credentials with read-only access to Bukov.
+Helm runs the Job before the rollout and mounts the completed generation read-only. Regular PR runs reuse it.
 
-For a manual Helm refresh, enable `frontend.config.enabled` and `timeseriesLod.job.enabled`, supply the claim
-and `timeseriesLod.job.sourceSecret`, and choose a new `timeseriesLod.generation` on each refresh. Set
-`timeseriesLod.job.enabled=false` on subsequent code-only upgrades. Without a matching overview, wide Full Range
-and Month windows report that the overview is unavailable. Refresh the overview after the source updates.
+For a manual Helm refresh, enable `frontend.config.enabled` and `timeseriesLod.job.enabled`, supply the claim,
+and choose a new `timeseriesLod.generation`. To use a separate Secret, set `timeseriesLod.job.sourceSecret`.
+A refresh on first install needs an existing Secret because the Job runs before Helm creates the dashboard Secret.
+Set `timeseriesLod.job.enabled=false` on later code-only upgrades. Refresh again after the source updates.
 
 ## Upgrading from chart 0.2.x
 

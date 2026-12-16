@@ -29,8 +29,8 @@ jobs:
         --reset-then-reuse-values
         --set timeseriesLod.job.enabled=${{ github.event_name == 'workflow_dispatch' && inputs.refresh-overview }}
         ${{ github.event_name == 'workflow_dispatch' && inputs.refresh-overview && format(
-          '--set-string timeseriesLod.existingClaim={0},timeseriesLod.job.sourceSecret={1},timeseriesLod.generation=r{2}-{3}',
-          vars.DASHBOARD_LOD_CLAIM, vars.DASHBOARD_LOD_SOURCE_SECRET, github.run_id, github.run_attempt) || '' }}
+          '--set-string timeseriesLod.existingClaim={0},timeseriesLod.generation=r{1}-{2}',
+          vars.DASHBOARD_LOD_CLAIM, github.run_id, github.run_attempt) || '' }}
       zarr-fuse-ref: ${{ github.head_ref || github.ref_name }}
     secrets:
       DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
