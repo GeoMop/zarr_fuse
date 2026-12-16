@@ -137,9 +137,7 @@ jobs:
           registry-username: ${{ vars.DOCKER_USERNAME }}
           registry-password: ${{ secrets.DOCKER_PASSWORD }}
           working-directory: .
-          extra-build-args: >-
-            --ignorefile dashboard/oci/frontend.containerignore
-            --build-arg APP_VERSION="${{ needs.get-version-tag.outputs.version-tag }}"
+          extra-build-args: --build-arg APP_VERSION="${{ needs.get-version-tag.outputs.version-tag }}"
 
   lint-helm-chart:
     name: Lint dashboard Helm chart

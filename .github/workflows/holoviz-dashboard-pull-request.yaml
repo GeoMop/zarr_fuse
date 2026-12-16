@@ -6,11 +6,6 @@ on:
     paths:
       - dashboard/**
   workflow_dispatch:
-    inputs:
-      refresh-overview:
-        description: Refresh Bukov overview
-        type: boolean
-        default: false
 jobs:
   build-and-deploy:
     name: Build and deploy HoloViz dashboard
@@ -25,12 +20,6 @@ jobs:
       namespace: zarr-fuse-dashboard-development
       release-name: holoviz-development
       views-path: dashboard/test_deployment/databuk/config/zf_view.yaml
-      extra-helm-args: >-
-        --reset-then-reuse-values
-        --set timeseriesLod.job.enabled=${{ github.event_name == 'workflow_dispatch' && inputs.refresh-overview }}
-        ${{ github.event_name == 'workflow_dispatch' && inputs.refresh-overview && format(
-          '--set-string timeseriesLod.existingClaim={0},timeseriesLod.generation=r{1}-{2}',
-          vars.DASHBOARD_LOD_CLAIM, github.run_id, github.run_attempt) || '' }}
       zarr-fuse-ref: ${{ github.head_ref || github.ref_name }}
     secrets:
       DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
