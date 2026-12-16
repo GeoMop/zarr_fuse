@@ -53,25 +53,15 @@ The generator reads the source store and saves smaller time-series summaries to 
 private persistent volume claim. Provision the claim in the release namespace. Use a storage class that supports
 mounting the claim from the Job and frontend pods according to how the cluster schedules them.
 
-Set `timeseriesLod.existingClaim` to the claim name and choose a `timeseriesLod.generation`, such as `v1`.
-With `frontend.config.enabled` set, install the chart to provide the view ConfigMap. Create a separate `ZF_S3_*`
-Secret with read access to the source
-for the generator. Render the Job with the same chart, config, image values, and release used by the dashboard.
+Set the GitHub repository variables `DASHBOARD_LOD_CLAIM` and `DASHBOARD_LOD_SOURCE_SECRET` to the storage claim
+and the Secret with read-only `ZF_S3_*` credentials in the development namespace. In the **HoloViz Dashboard -
+pull request** workflow, choose **Run workflow** and check **Refresh Bukov overview**. Helm runs the Job before
+the rollout and mounts the completed generation read-only in the dashboard. Regular PR runs reuse that generation.
 
-```bash
-helm template "$RELEASE" "$CHART" --namespace "$NAMESPACE" -f "$VALUES" \
-  --show-only templates/frontend/timeseries-lod-job.yaml \
-  --set timeseriesLod.job.enabled=true \
-  --set timeseriesLod.job.sourceSecret=lod-source-read > build-lod-job.yaml
-kubectl -n "$NAMESPACE" apply -f build-lod-job.yaml
-```
-
-Check that the Job succeeded before pointing the dashboard at the generated version. The frontend mounts the claim
-read-only. Keep `timeseriesLod.job.enabled` false in the Helm release. Without a matching overview, wide Full Range
-and Month windows report that the overview is unavailable. Bounded raw reads remain available.
-For refreshes, generate a new version while the frontend serves the current one. After the new Job succeeds,
-upgrade the release to point to that generation. Treat generated summaries as data with the same access needs
-as the original measurements.
+For a manual Helm refresh, enable `frontend.config.enabled` and `timeseriesLod.job.enabled`, supply the claim
+and `timeseriesLod.job.sourceSecret`, and choose a new `timeseriesLod.generation` on each refresh. Set
+`timeseriesLod.job.enabled=false` on subsequent code-only upgrades. Without a matching overview, wide Full Range
+and Month windows report that the overview is unavailable. Refresh the overview after the source updates.
 
 ## Upgrading from chart 0.2.x
 
