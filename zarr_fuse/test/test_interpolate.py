@@ -269,7 +269,7 @@ def test_interpolate_coord_sorted_reports_values_before_the_start(caplog):
     new = np.array([0.05, 0.5, 1.0])
     schema = zf_schema.Coord(_ctx(dict(name="depth", unit="", sorted=True)))
 
-    caplog.set_level(logging.ERROR, logger="zarr_fuse.interpolate")
+    caplog.set_level(logging.WARNING, logger="zarr_fuse.interpolate")
     idx_sorter = sort_by_coord(new, old, schema, dflt_logger)
     merged, _ = interpolate_coord(new, old, idx_sorter, schema, dflt_logger)
 

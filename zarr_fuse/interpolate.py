@@ -195,7 +195,7 @@ def interpolate_coord(new_values:np.ndarray, old_values:np.ndarray,
         # Bukov dataset. It should be generalized to a sorted coord with a prescribed set or range of values.
         # This will be considered once interpolate will be refactored into an independent filter.
         if len(old_values) > 0 and new_sorted[0] < old_values[0]:
-            log.error(
+            log.warning(
                 f"Dimension {schema.name}: values before the first stored value {old_values[0]} "
                 f"can not be added. Rejected coordinates: {new_sorted[new_sorted < old_values[0]]}."
             )
