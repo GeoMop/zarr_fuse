@@ -11,6 +11,7 @@ import panel as pn
 import param
 from panel.io.model import JSCode
 
+from dashboard import profiling
 from dashboard.plot_styles import COLORS, MARKER_SHAPES, SHAPE_TO_SVG
 
 
@@ -46,6 +47,11 @@ class _PerfMetrics:
             f"click->rebuild_avg={click_avg:.1f}ms "
             f"rebuild_avg={rebuild_avg:.1f}ms"
         )
+
+    def log(self) -> None:
+        """Emit the current counters through the ``dashboard.performance`` logger."""
+        if profiling.profiling_enabled():
+            profiling.log_message(self.report())
 
 
 perf = _PerfMetrics()
@@ -297,6 +303,10 @@ class SelectionState(param.Parameterized):
         mirroring ``add_site`` bookkeeping without rebuilding the table for a
         brand-new row.  Bumps *version* (redraw plots) and, when the depth set
         changes, *layout_version* (adds the depth columns to the table).
+        Each of the two notifications is timed separately on the active
+        operation summary (``fill_site.layout_notify``,
+        ``fill_site.version_notify``) so synchronous Panel/Param callbacks
+        can be attributed to the right counter.
 
         Returns ``False`` when no site with *entity_index* is registered (the
         caller should ``register_site`` then ``fill_site`` instead).
@@ -330,11 +340,13 @@ class SelectionState(param.Parameterized):
                 self._checked_count += 1
 
         if depth_changed:
-            self.layout_version += 1
+            with profiling.measure("fill_site.layout_notify"):
+                self.layout_version += 1
             print(f"[SelectionState] Filled site idx={entity_index} (depths changed)")
         else:
             print(f"[SelectionState] Filled site idx={entity_index}")
-        self._bump_version()
+        with profiling.measure("fill_site.version_notify"):
+            self._bump_version()
         return True
 
     def update_site_data(self, entity_index, series, times, depths=None) -> bool:
@@ -1069,7 +1081,7 @@ def build_plot_selection_panel(
         finally:
             elapsed = (time.perf_counter() - t0) * 1000
             perf.rebuild_duration_ms.append(elapsed)
-            print(f"[perf] _rebuild_table #{perf.full_rebuild_count}: {elapsed:.1f}ms")
+            profiling.add_stage("table.rebuild", elapsed / 1000.0)
 
     def _cancel_bump_timer(*, clear_loading=False):
         nonlocal _bump_timer
@@ -1103,36 +1115,39 @@ def build_plot_selection_panel(
             _bump_timer.daemon = True
             _bump_timer.start()
 
-    def _flush_bump(generation=None):
+    def _flush_bump(generation: int | None = None) -> None:
+        """Run synchronous version watchers for the latest scheduled edit."""
         nonlocal _bump_timer
         if generation is not None and generation != _bump_generation:
             return
-        _bump_timer = None
-        perf.version_bump_count += 1
-        state.version += 1
-        if table_loading is not None:
-            table_loading.visible = False
-        print(f"[perf] _flush_bump -> version={state.version} (total bumps={perf.version_bump_count})")
-        print(perf.report())
+        with profiling.measure("selection.edit.flush", mode="operation", version=state.version + 1):
+            _bump_timer = None
+            perf.version_bump_count += 1
+            profiling.count("selection.version_bump")
+            state.version += 1
+            if table_loading is not None:
+                table_loading.visible = False
 
-    def _sync_orientation(event=None):
+    def _sync_orientation(event=None) -> None:
+        """Apply the selected axes and rebuild the table before notifying plots."""
         nonlocal _orientation_lock
         if _orientation_lock:
             return
         _orientation_lock = True
         try:
-            if row_select.value == col_select.value:
-                other = next(
-                    (k for k, v in available_dims.items() if v != row_select.value),
-                    None,
-                )
-                if other is not None:
-                    col_select.value = available_dims[other]
-            state.row_dim = row_select.value
-            state.col_dim = col_select.value
-            _cancel_bump_timer(clear_loading=True)
-            _rebuild_table()
-            state.version += 1
+            with profiling.measure("selection.orientation", mode="operation"):
+                if row_select.value == col_select.value:
+                    other = next(
+                        (k for k, v in available_dims.items() if v != row_select.value),
+                        None,
+                    )
+                    if other is not None:
+                        col_select.value = available_dims[other]
+                state.row_dim = row_select.value
+                state.col_dim = col_select.value
+                _cancel_bump_timer(clear_loading=True)
+                _rebuild_table()
+                state.version += 1
         finally:
             _orientation_lock = False
 
@@ -1224,8 +1239,6 @@ def build_plot_selection_panel(
         _schedule_bump()
         edit_elapsed = (time.perf_counter() - t_edit) * 1000
         perf.edit_handler_ms.append(edit_elapsed)
-        print(f"[perf] on_edit ({row_key},{col})={new_value}: "
-              f"{edit_elapsed:.1f}ms (state->schedule, no Bokeh round-trip)")
 
     table.on_edit(_on_edit_cell)
 
