@@ -204,7 +204,7 @@ class TestBoreholeSelectPipeline:
             def get_variable_metadata(self, view_name: str, group_path: str, variable: str):
                 return {"unit": "degC"}
 
-            def get_timeseries_data(
+            def get_timeseries_site_metadata(
                 self,
                 view_name: str,
                 group_path: str,

@@ -11,23 +11,38 @@ moved the red line, because that re-anchored the markers to the view window.
 from __future__ import annotations
 
 from typing import Any
+from types import SimpleNamespace
 
 import holoviews as hv
 import numpy as np
 import pandas as pd
 import pytest
+import xarray as xr
 from bokeh.models import GlyphRenderer
 from bokeh.models.glyphs import Scatter as ScatterGlyph
 
 from dashboard.multi_time_views import build_timeseries_views
 from dashboard.plot_selection import SelectionState
 
-_TIMES = pd.date_range("2022-01-01", "2026-12-31", freq="D")
+_TIMES = pd.date_range("2022-01-01", "2024-12-31", freq="D")
 _VIEWS = ("left", "mid", "right")
 
 
 class _FakeClient:
-    """Minimal client stub: only the view config is needed for rendering."""
+    """Serve bounded reads from the fixture's site data."""
+
+    def __init__(self, state: SelectionState) -> None:
+        self.state = state
+
+    def get_timeseries_group(self, *_):
+        return None, SimpleNamespace(time="time", vertical="vertical"), _TIMES
+
+    def get_timeseries_window_data(self, *_, entity_index, depth_indices, start, end, **kwargs):
+        site = next(site for site in self.state.sites if site["entity_index"] == entity_index)
+        data = xr.DataArray(
+            np.column_stack(site["series"]), dims=("time", "vertical"), coords={"time": _TIMES},
+        )
+        return data.sel(time=slice(start.tz_localize(None), end.tz_localize(None))).isel(vertical=list(depth_indices))
 
     def get_view(self, view_name: str) -> dict:
         return {
@@ -50,8 +65,8 @@ class _FakeData:
     group_path = "/"
     display_variable = "temp"
 
-    def __init__(self) -> None:
-        self.client = _FakeClient()
+    def __init__(self, state: SelectionState) -> None:
+        self.client = _FakeClient(state)
 
 
 def _build_views() -> dict[str, hv.DynamicMap]:
@@ -65,7 +80,7 @@ def _build_views() -> dict[str, hv.DynamicMap]:
         series=[values, values * 0.5],
         times=_TIMES,
     )
-    data = _FakeData()
+    data = _FakeData(state)
     map_state = {
         "lats": [47.0],
         "lons": [11.0],
@@ -134,7 +149,7 @@ def _build_two_site_views():
         series=[stale_values],
         times=_TIMES,
     )
-    data = _FakeData()
+    data = _FakeData(state)
     map_state = {
         "lats": [47.0, 47.0],
         "lons": [11.0, 11.0],

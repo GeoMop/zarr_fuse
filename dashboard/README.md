@@ -209,6 +209,34 @@ Relative paths resolve against `base_dir`, the directory above the configuration
 
 Include the `tile_build` section to build and upload tiles if the S3 prefix does not yet contain any. Use `--force` to rebuild them. See [Tile Pyramid Guide](docs/tile_pyramid_README.md) for details.
 
+## Test Bukov time-series LOD locally
+
+Run these commands in PowerShell from the repository root with the dashboard dependencies installed in `.venv`
+and the usual Bukov S3 credentials available to the process or its dashboard configuration.
+
+```powershell
+$env:ZF_VIEW_PATH = (Resolve-Path dashboard/test_deployment/databuk/config/zf_view.yaml).Path
+$lodWorkdir = Join-Path (Get-Location) 'dashboard/test/workdir/bukov-lod-v1'
+.\.venv\Scripts\python.exe -m dashboard.scripts.build_timeseries_lods `
+    $env:ZF_VIEW_PATH bukov_endpoint /bukov --workdir $lodWorkdir
+if ($LASTEXITCODE -ne 0) { throw 'LOD generation failed' }
+$env:ZF_TIMESERIES_LOD_PATH = Join-Path $lodWorkdir 'timeseries-overviews/rock_temp.zarr'
+.\.venv\Scripts\python.exe -m dashboard.serve_dashboard
+```
+
+Open `http://localhost:5006`, choose `rock_temp`, and select a borehole. Full Range and Month use precomputed
+points when more than 1,200 source timestamps are visible per trace. Zooming into a smaller window shows
+original measurements. Day always uses original measurements. A coarsest level can exceed the point budget
+when preserving real missing-data gaps. If the overview is missing, Full Range and Month report that it is
+unavailable for wide windows. Narrow windows and Day still read from the original source.
+
+The generator reads the original measurement chunks once per generation and writes a private Zarr directory.
+It runs as a separate command. Choose a new work directory to regenerate after adding data or correcting
+measurements, then change `ZF_TIMESERIES_LOD_PATH` and restart the dashboard. The loader checks the source identity,
+depths, and borehole names. Wide windows keep showing the saved snapshot when the live timestamps change. Rebuild
+the overview to include new or corrected readings in wide windows.
+Keep the generated store out of Git. See the [benchmark](docs/timeseries-lod-benchmark.md).
+
 ## Scripts
 
 Developer utilities are in [scripts/](scripts). Scripts read `ZF_S3_*` credentials from the environment (including the gitignored `scripts/.env` when present). Their module docstrings contain detailed usage instructions.
