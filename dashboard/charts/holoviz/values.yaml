@@ -66,6 +66,11 @@ frontend:
       seccompProfile:
         type: RuntimeDefault
 
+timeseriesLod:
+  enabled: false
+  storageSize: 1Gi
+  storageClassName: ""
+
 ingress:
   className: "nginx"
   annotations:

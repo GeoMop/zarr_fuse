@@ -1,0 +1,16 @@
+{{- if .Values.timeseriesLod.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "holoviz.fullname" . }}-lod
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with .Values.timeseriesLod.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.timeseriesLod.storageSize | quote }}
+{{- end }}
