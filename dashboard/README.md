@@ -232,8 +232,9 @@ unavailable for wide windows. Narrow windows and Day still read from the origina
 
 The generator reads the original measurement chunks once per generation and writes a private Zarr directory.
 It runs as a separate command. Choose a new work directory to regenerate after adding data or correcting
-measurements, then change `ZF_TIMESERIES_LOD_PATH` and restart the dashboard. The loader checks the time axis,
-depths, and borehole names against the source. Value-only corrections require a new generation as well.
+measurements, then change `ZF_TIMESERIES_LOD_PATH` and restart the dashboard. The loader checks the source identity,
+depths, and borehole names. Wide windows keep showing the saved snapshot when the live timestamps change. Rebuild
+the overview to include new or corrected readings in wide windows.
 Keep the generated store out of Git. See the [benchmark](docs/timeseries-lod-benchmark.md).
 
 ## Scripts

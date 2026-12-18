@@ -10,7 +10,7 @@ import pandas as pd
 import zarr
 
 from dashboard.data import LocalClient
-from dashboard.timeseries_lod_store import locate_lod_window, open_lod_store, time_axis_digest
+from dashboard.timeseries_lod_store import locate_lod_window, open_lod_store
 
 
 SeriesKey = tuple[int, int]
@@ -44,7 +44,7 @@ class TimeseriesLoader:
         self._overview = None
         self._overview_checked = False
 
-    def _open_matching_overview(self, dataset, fields, times: pd.DatetimeIndex) -> zarr.Group | None:
+    def _open_matching_overview(self, dataset, fields) -> zarr.Group | None:
         if self._overview_checked:
             return self._overview
         self._overview_checked = True
@@ -57,8 +57,6 @@ class TimeseriesLoader:
             depths = dataset[fields.vertical].values
             if (
                 attrs.get("source") == "/".join(filter(None, self.context))
-                and attrs.get("source_shape") == [len(times), len(names), len(depths)]
-                and attrs.get("source_time_digest") == time_axis_digest(times)
                 and np.array_equal(overview["borehole"][:], names)
                 and np.array_equal(overview["depth"][:], depths, equal_nan=True)
             ):
@@ -86,7 +84,7 @@ class TimeseriesLoader:
         if count <= self.point_budget:
             return TimeseriesWindow(self._read_raw(fields, start, end, series))
 
-        overview = self._open_matching_overview(dataset, fields, times)
+        overview = self._open_matching_overview(dataset, fields)
         if overview is None or not overview.attrs["level_count"]:
             return TimeseriesWindow({}, status="Overview unavailable. Zoom in.")
         try:
