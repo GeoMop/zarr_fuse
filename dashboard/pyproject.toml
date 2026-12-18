@@ -63,7 +63,6 @@ zf-dashboard = "dashboard.serve_dashboard:main"
 [tool.setuptools]
 packages = [
   "dashboard",
-  "dashboard.scripts",
 ]
 
 [tool.setuptools.package-dir]

@@ -234,8 +234,7 @@ The generator reads the original measurement chunks once per generation and writ
 It runs as a separate command. Choose a new work directory to regenerate after adding data or correcting
 measurements, then change `ZF_TIMESERIES_LOD_PATH` and restart the dashboard. The loader checks the time axis,
 depths, and borehole names against the source. Value-only corrections require a new generation as well.
-Keep the generated store out of Git and container images. See the [benchmark](docs/timeseries-lod-benchmark.md)
-and [chart instructions](charts/holoviz/README.md#bukov-rock-temperature-lod-data).
+Keep the generated store out of Git. See the [benchmark](docs/timeseries-lod-benchmark.md).
 
 ## Scripts
 
