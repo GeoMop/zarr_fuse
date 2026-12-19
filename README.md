@@ -1,59 +1,103 @@
 # zarr-fuse
-Prototype project for collecting, dynamic fusion, viewing and publishing of sciantific datasets.
 
-Implemented features:
-- allow definition of a scientific dataset using a simple YAML based language
-- allow merging individual contributions to the dataset,
-  converting to common structure
-- example visualization container web app
+## Overview
 
-Near term future:
-- test more complex updates, non-continuous arrays
-  Coords are not automaticaly sorted !!
-  Updating tables could have different time stepping in each update!!
-  Merge with sort preserved
-  Allow to intepolate table to common coordinates with given time step.
-- Refactor schema of single ds to a dedicated class
-- method to get schema of whole dataset
-- review of the schema YAML syntax
-- full support for remote (S3) storage, keys management, CESNET specialities
-- unify design of plotting classes
+![Raw data → Curated by ingress → Merged data in Zarr → Dashboard](docs/images/data-processing.png)
 
-Changes in SCHEMA:
-- move complete COORD spec into COORDS, Undrestand coords as extendet VARS
+**zarr-fuse** is a Python library and web application for the collaborative collection and publication of scientific
+datasets according to the [FAIR principles](https://www.gofair.foundation/fair-principles).
 
+**Development status.** Version 1.0 is targeted for June 2027. The features below describe the planned release.
+Use current releases for evaluation only.
 
-Contemplated features:
-- move to TileDB backend with native support for checkpointing/versioning and sparse dimensions
-  [ChatGPT research](https://chatgpt.com/share/68173f9f-3748-8004-ab29-4cedd87ce136)
-- test support for vast datasets and parallel IO
+1. **Define the dataset.** A data steward creates the data schemas and configures the data curation pipelines using
+   built-in filters or custom Python code.
+2. **Contribute data.** Contributors can upload files through a web interface generated from the input data schema.
+   Continuous data streams can be set up for instruments and services.
+3. **Curation and merge.** `Ingress` automatically standardizes incoming data and checks it against the input schema.
+   The configured pipeline can then merge each contribution into the common dataset while preserving links to the
+   original dataset.
+4. **Inspect and revise.** Use the ZF-view dashboard to review merged or intermediate datasets. Fix the data or adjust
+   the pipeline, then rerun the pipeline.
 
-- generic data collection schemas
-  - container accepting instrument data SEND requests, then writes using instument descriptions schema
-  - container or local script updating the storage with given CSV, the source should be defined in the dataset schema.
-  - container scrap the data, again source should be defined in the dataset schema.
-- checking the dataset constraints
-- data transforms
-- allow selection of subdatasets by various criteria
-- expressing data source metadata
-- versioning of individual contributions
-- ZENODO export /import (with metadata)
-- person authentication
-- automatized collection of metadata from the format definition and definition of data sources and persons
-- generic data visualization building blocks for web apps
+### Define the dataset
 
-- Documentation of raw data collection and merging process.
-- Reproducible publication on ZENODO under FAIR principles.
-- Metadata schemata: DublinCore, Data Cite, DCAT, DDI (TODO: review)
+A schema records what each quantity means, how it is indexed, which units to use, and which values are allowed. Data
+stewards use schemas to define the structure of datasets and configure pipelines to validate, standardize, curate,
+transform, or merge contributions as the common dataset grows.
 
-Expected usecases:
-- Continuous collection of weather data from yr.no forecast to form a consistent dataset of historical data.
-  Allow visualization of different quantities at different locations over different time ranges.
+### Contribute data
 
-- Manual and automatic updates of collected weather data, sensor data and Kalman inversion results.
-  Manual updates of the measured data, automatic updates from Kalman inversions.
+The `ingress` service can fetch data such as weather forecasts from online sources or receive measurements sent by a
+monitoring station. Scientists can also upload individual measurements or data from an in situ campaign.
+These routes let teams combine long-running monitoring with occasional field measurements in the same dataset.
+All raw data are stored for future processing or reprocessing.
 
-Different techniques and tools will be tried to achieve these goals.
+### Curation and merge
+
+The curation workflow uses readers for different input formats and processes the data in a common form, a
+multidimensional [xarray dataset][xarray]. In such a dataset, variables can share axes or use different ones.
+Coordinates label positions along those axes with values such as timestamps and site names, as shown in the left
+figure below.
+
+A pandas [DataFrame][pandas] is a table-shaped special case, with variables in columns and individual observations in
+rows. Tables are flexible for small datasets and useful for sparse observations because they can list only the
+combinations that were measured. **Pivoting** turns coordinate columns into array axes and places each value at its
+coordinates, as shown in the right figure.
+
+Readers usually return raw data as a DataFrame. The workflow then uses the schema and predefined filters to
+standardise units, variable names, category labels, and data types. Other filters can interpolate data, reorder
+contributions, pivot tables, and merge datasets. All filters also run checks against the dataset schemas and report
+errors and their sources in a shared log.
+
+zarr-fuse uses [Icechunk][icechunk] to track versions of raw data and of intermediate and merged datasets. It currently
+supports S3-compatible remote storage. Adding support for Azure and Google Cloud storage should be straightforward.
+Parallel reads and writes are possible for large datasets and computationally intensive applications.
+See the [feature guide](docs/features.md).
+
+<p align="center">
+  <img src="docs/images/example_schema.png" width="59%"
+       alt="Temperature and pore pressure indexed by time, borehole, and depth">
+  &nbsp;
+  <img src="docs/images/table-to-array.png" width="33%"
+       alt="Pivoting a table of observations into an array with gaps for missing values">
+  <br>
+  <em>Multidimensional dataset (left) · DataFrame to array (right)</em>
+</p>
+
+[xarray]: https://docs.xarray.dev/en/stable/user-guide/data-structures.html#dataset
+[pandas]: https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.html
+[icechunk]: https://icechunk.io/en/stable/
+
+### Inspect and revise
+
+The `ZF-view` dashboard lets researchers inspect own currated contributions as well as the merged datasets in a generic graphing web application. Notably, the overview of the error logs and detailed inspection of running and completed workflows enables post-mortem debugging, fixing raw data or processing workflow and rerun the processing. See [ZF-view](dashboard/README.md).
+
+### FAIR publishing
+The system is build for easy dataset publication on public repositories like Zenodo. The schema and individual contributions can hold metadata. A simplified metadata handling and semiautomatic publication of better documented and fully machine readable datasets isplaned for the end of 2027.
+
+## Alternative tools
+
+These open-source tools cover different parts of the workflow planned for zarr-fuse 1.0.
+
+- **Grist Core** gives collaborators a spreadsheet-like interface for editing linked tables, with formulas and access
+  rules. It suits projects whose data fit in rows and columns. Merging those tables into multidimensional arrays
+  requires a separate processing step. [Grist Core](https://github.com/gristlabs/grist-core)
+- **OpenRefine** helps researchers clean messy tables interactively, for example by grouping spelling variants of the
+  same category. Recurring ingestion and updates to a shared dataset require a separate workflow.
+  [OpenRefine manual](https://openrefine.org/docs/manual/transforming/)
+- **Pangeo** brings together xarray, Dask, Zarr, and Jupyter for large-scale array analysis. A team can use the same
+  data model as zarr-fuse and choose its own analysis tools. Shared contribution forms, schema checks, and a dataset
+  dashboard require project-specific integration. [Pangeo ecosystem](https://pangeo.io/#ecosystem)
+- **Galaxy** lets researchers build and rerun analyses in a browser and share the history of each run. Maintaining a
+  shared Zarr dataset from ongoing contributions would require a collection and merge workflow tailored to the project.
+  [Galaxy](https://galaxyproject.org/)
+- **TileDB Embedded** stores dense and sparse multidimensional arrays and can read earlier versions. Its native sparse
+  arrays suit measurements that cover only a small fraction of possible coordinate combinations. Collection, curation,
+  and visualisation need additional tools. [TileDB Embedded](https://github.com/TileDB-Inc/TileDB)
+- **Dataverse** publishes research datasets with descriptive metadata, version histories, and citable identifiers such
+  as DOIs. It suits archiving a dataset release. Continuous collection and merging take place upstream.
+  [Dataverse dataset guide](https://guides.dataverse.org/en/latest/user/dataset-management.html)
 
 ## Install
 
