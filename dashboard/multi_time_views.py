@@ -11,7 +11,7 @@ from holoviews import streams
 
 from dashboard import profiling
 from dashboard.config import _resolve_fields_for_group_raw
-from dashboard.debug_log import debug, debug_enabled
+from dashboard.debug_log import debug
 
 logger = logging.getLogger(__name__)
 
@@ -642,16 +642,13 @@ def build_timeseries_views(
             with profiling.measure("ts.markers"):
                 overlay = overlay * build_marker_overlay(view=view, x_range=marker_window, xlim=xlim)
             overlay = overlay * hv.VLine(center_time).opts(color="red", line_width=2)
-            if debug_enabled():
-                n_visible = int(np.sum((times >= xlim[0]) & (times <= xlim[1])))
-                debug(
-                    "[ylim] view=%s xlim=(%s, %s) n_visible=%s ylim=%s",
-                    view,
-                    xlim[0],
-                    xlim[1],
-                    n_visible,
-                    ylim,
-                )
+            debug(
+                "[ylim] view=%s xlim=(%s, %s) ylim=%s",
+                view,
+                xlim[0],
+                xlim[1],
+                ylim,
+            )
             if ylim is None:
                 full_xlim = (times.min(), times.max())
                 ylim = _compute_ylim(times, selected_combos, full_xlim)

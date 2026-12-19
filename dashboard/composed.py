@@ -2,6 +2,8 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from functools import partial
+import html
+import traceback
 
 import holoviews as hv
 import panel as pn
@@ -15,6 +17,9 @@ from dashboard.config import (
     load_views,
 )
 from dashboard.data import LocalClient, load_data
+from dashboard.log_buffer import mask_secrets
+from dashboard.log_view import LogView, build_logs_link
+from dashboard.logs_page import LOGS_TAB_URL
 from dashboard.map_views import build_map_view, fetch_map_payload
 from dashboard.multi_time_views import (
     MapClickOperation,
@@ -53,6 +58,46 @@ pn.config.reconnect = True
 pn.config.notifications = True
 hv.extension("bokeh")
 hv.renderer("bokeh").theme = "dark_minimal"
+
+_POPULATE_PAUSE = 0.05
+
+_LOGS_MODAL_CSS = """
+.dialog-content {
+    background: #0b1220;
+    padding: 0;
+    width: min(1100px, 94vw);
+    height: min(680px, 86vh);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+}
+.dialog-content > :not(.pnx-dialog-close) {
+    min-height: 0;
+    height: 100%;
+    flex: 1 1 auto;
+    min-width: 0;
+}
+.dialog-content .pnx-dialog-close {
+    position: absolute;
+    top: 6px;
+    right: 8px;
+    width: 1.5em;
+    height: 1.5em;
+    z-index: 100003;
+    color: #94a3b8;
+}
+.dialog-content .pnx-dialog-close:hover {
+    background: rgba(148, 163, 184, 0.2);
+}
+.zf-log-view {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    position: relative;
+}
+"""
 
 
 def _placeholder_root(sizing_mode: str, label: str) -> pn.Column:
@@ -195,6 +240,17 @@ def _build_dashboard(
     node_hint = None
     store_info = None
     reload_button = None
+
+    # ── Server log viewer (sidebar text link + modal, no layout change) ──
+    log_view = LogView(active=False)
+    logs_modal = pn.Modal(log_view, stylesheets=[_LOGS_MODAL_CSS])
+
+    def _on_logs_modal_open(event) -> None:
+        log_view.set_active(bool(event.new))
+
+    logs_modal.param.watch(_on_logs_modal_open, "open")
+    logs_link = build_logs_link()
+    logs_link.on_click(lambda _event: setattr(logs_modal, "open", True))
 
     # ── Variable dropdown for the plot selection panel ──────────────
     plot_var_selector = pn.widgets.Select(
@@ -750,7 +806,7 @@ def _build_dashboard(
                     for control in controls:
                         control.disabled = True
                     with profiling.measure("pane.attach", mode="standalone", pane="controller"):
-                        controller.objects = controller_content.objects
+                        controller.objects = [*controller_content.objects, logs_link]
                         controller.styles = dict(controller_content.styles)
                 except Exception as exc:  # noqa: BLE001 - keep other panes available
                     report_failure("Dataset panel", exc, controller)
@@ -1032,6 +1088,7 @@ myLayout.registerComponent('view', function(container, componentState) {
 
 myLayout.init();
 </script>
+{{ embed(roots.logs_modal) }}
 {%% endblock %%}
 """
 
@@ -1048,5 +1105,47 @@ myLayout.init();
     tmpl.add_panel("bottom_left", bottom_left)
     tmpl.add_panel("bottom_mid", bottom_mid)
     tmpl.add_panel("bottom_right", bottom_right)
+    tmpl.add_panel("logs_modal", logs_modal)
 
     return tmpl, _populate_and_finish
+
+
+def _build_crash_page(tb: str) -> pn.Column:
+    """Render the initial-load failure page shown instead of the dashboard."""
+    trace = html.escape(mask_secrets(tb))
+    return pn.Column(
+        pn.pane.Alert(
+            "Dashboard failed to load. The full server log is available at /logs.",
+            alert_type="danger",
+            sizing_mode="stretch_width",
+        ),
+        pn.pane.HTML(
+            "<pre style='margin:0;padding:12px;border-radius:8px;"
+            "background:#111827;color:#fca5a5;overflow:auto;"
+            "white-space:pre-wrap;word-break:break-word;max-height:70vh;'>"
+            f"{trace}</pre>",
+            sizing_mode="stretch_both",
+        ),
+        pn.pane.HTML(
+            f'<a href="{LOGS_TAB_URL}" target="_blank" rel="noopener" '
+            'style="color:#93c5fd;font-size:13px;">'
+            "Open full server logs &#8594;</a>",
+            sizing_mode="stretch_width",
+        ),
+        sizing_mode="stretch_both",
+        styles={
+            "background": "#0b1220",
+            "padding": "16px",
+            "color": "#cbd5e1",
+        },
+    )
+
+
+def build_dashboard_or_error():
+    """Build the dashboard, returning a readable crash page if bootstrap fails."""
+    try:
+        return build_dashboard()
+    except Exception:  # noqa: BLE001 - the crash page is the fallback
+        traceback.print_exc()
+        print("[session] build_dashboard failed; returning crash page")
+        return _build_crash_page(traceback.format_exc())

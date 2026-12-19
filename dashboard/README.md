@@ -50,9 +50,8 @@ TILE_BUCKET=my-bucket
 TILE_PREFIX=my_tiles/
 ZF_CACHE_DIR=/tmp/zf_tiles
 
-# Optional: profiling and diagnostics (disabled by default)
+# Optional: performance profiling (disabled by default)
 DASHBOARD_PROFILE=0
-DASHBOARD_DEBUG=0
 ```
 
 Default server values are `SERVE_BIND=0.0.0.0` and `SERVE_PORT=5006`. The default tile settings are `TILE_BUCKET=app-databuk-test-service`, `TILE_PREFIX=test_tiles/`, and a system temporary directory for `ZF_CACHE_DIR`.
@@ -97,22 +96,9 @@ The WebSocket probe (`patch_probe.py`) is installed by `serve_dashboard.py` when
 Reported send time covers server-side serialization and writing to the connection. Browser rendering
 time is outside this measurement.
 
-**Debug logging** is controlled independently by `DASHBOARD_DEBUG`:
-
-```bash
-# Linux / macOS
-DASHBOARD_DEBUG=1 zf-dashboard
-```
-
-```powershell
-# PowerShell (Windows)
-$env:DASHBOARD_DEBUG = "1"
-zf-dashboard
-```
-
-Debug messages use the `dashboard.debug` logger. For example, configuration diagnostics can report where `zf_view.yaml` was found. Disabled debug calls avoid unnecessary message formatting or expensive diagnostic calculations.
-
-Both flags are disabled by default and are evaluated when the respective Python modules are imported. To change them reliably, restart the dashboard process. They can also be enabled simultaneously.
+Configuration and plotting diagnostics go through the separate `dashboard.debug` logger.
+The log viewer captures the server output, including profiling records when enabled.
+Restart the dashboard process after changing `DASHBOARD_PROFILE` because the flag is read at startup.
 
 ### Quick start (using default Bukov config)
 
@@ -245,7 +231,7 @@ Developer utilities are in [scripts/](scripts). Scripts read `ZF_S3_*` credentia
 - `profiling.py` — opt-in timing, operation summaries, and counters (`DASHBOARD_PROFILE`).
 - `perf_summary.py` — formatting and output for performance records.
 - `patch_probe.py` — optional outgoing Bokeh WebSocket patch measurements.
-- `debug_log.py` — optional debug diagnostics (`DASHBOARD_DEBUG`).
+- `debug_log.py` — dashboard debug diagnostics.
 - `sidebar.py` — sidebar controls and depth selector.
 - `tile_service.py` — S3 tile URL presigning (Tornado handler).
 - `serve_dashboard.py` — console-script entry point and WebSocket probe setup.
