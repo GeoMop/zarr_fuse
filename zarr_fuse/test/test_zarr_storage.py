@@ -687,6 +687,7 @@ def test_merge_ds_preserves_values_across_overlap_and_extensions(tmp_path):
         pytest.param("float64", "nan", np.float64, id="float"),
         pytest.param("int64", -1, np.int64, id="integer"),
         pytest.param("str[8]", "<NA>", "U8", id="string"),
+        pytest.param("str", "<NA>", np.dtypes.StringDType(), id="vlen-string"),
     ],
 )
 def test_merge_ds_respects_schema_na_value(tmp_path, var_type, na_value, dtype):
@@ -728,6 +729,37 @@ def test_merge_ds_respects_schema_na_value(tmp_path, var_type, na_value, dtype):
     expected = np.array([[10, 20, 30], [na_value, 40, na_value]], dtype=dtype)
     assert result.dtype == expected.dtype
     npt.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize(
+    ("var_type", "dtype"),
+    [
+        pytest.param("str[4]", np.dtype("<U4"), id="fixed"),
+        pytest.param("str", np.dtypes.StringDType(), id="variable"),
+    ],
+)
+def test_str_keeps_unicode(tmp_path, var_type, dtype):
+    """
+    Both string types store any Unicode characters. The str[n] is UTF-32 with a fixed size
+    of 4*n bytes, so n counts characters, not UTF-8 bytes.
+    """
+    schema_dict = {
+        "VARS": {
+            "label": {"type": var_type, "coords": ["x"]},
+        },
+        "COORDS": {
+            "x": {"unit": "", "type": "int64", "sorted": False},
+        },
+        "ATTRS": {"STORE_URL": str(tmp_path / "unicode.zarr")},
+    }
+    labels = np.array(["žluť", "°C", "µS/m"], dtype=dtype)
+
+    node = zf.open_store(schema_dict)
+    node.update_from_ds(xr.Dataset({"label": ("x", labels)}, coords={"x": [0, 1, 2]}))
+
+    result = zf.open_store(schema_dict).dataset["label"]
+    assert result.dtype == dtype
+    npt.assert_array_equal(result, labels)
 
 
 def test_update_does_not_spread_nan_interpolation(tmp_path):
@@ -802,6 +834,77 @@ def test_write_ds_partial_chunk_update(smart_tmp_path):
 
     reopened = zf.open_store(schema_dict).dataset
     np.testing.assert_array_equal(reopened["data"].values, np.array([10.0, 12.0]))
+
+
+def test_first_update_chunks_by_schema_chunk_size(tmp_path):
+    """The chunk shape follows the schema chunk_size of every dimension, not the size of the first update."""
+    schema_dict = {
+        "VARS": {
+            "data": {"unit": "", "type": "float64", "coords": ["x"]},
+            "grid": {"unit": "", "type": "float64", "coords": ["x", "y"]},
+        },
+        "COORDS": {
+            "x": {"unit": "", "type": "float64", "chunk_size": 3},
+            "y": {"unit": "", "type": "float64"},
+        },
+        "ATTRS": {"STORE_URL": str(tmp_path / "first_update_chunks.zarr")},
+    }
+
+    zf.open_store(schema_dict).update(
+        pl.DataFrame({"x": [0.0, 0.0], "y": [0.0, 1.0], "data": [10.0, 10.0], "grid": [1.0, 2.0]})
+    )
+    zf.open_store(schema_dict).update(pl.DataFrame({
+        "x": [1.0, 2.0, 3.0, 4.0],
+        "y": [0.0, 0.0, 0.0, 0.0],
+        "data": [11.0, 12.0, 13.0, 14.0],
+        "grid": [3.0, 4.0, 5.0, 6.0],
+    }))
+
+    group = zarr.open_group(str(tmp_path / "first_update_chunks.zarr"), mode="r")
+    assert group["x"].chunks == (3,)
+    assert group["data"].chunks == (3,)
+    assert group["grid"].chunks == (3, 1024)
+    assert group["y"].chunks == (1024,)
+
+    ds = zf.open_store(schema_dict).dataset
+    np.testing.assert_array_equal(ds["x"].values, [0.0, 1.0, 2.0, 3.0, 4.0])
+    np.testing.assert_array_equal(ds["data"].values, [10.0, 11.0, 12.0, 13.0, 14.0])
+    np.testing.assert_array_equal(
+        ds["grid"].values,
+        [[1.0, 2.0], [3.0, np.nan], [4.0, np.nan], [5.0, np.nan], [6.0, np.nan]],
+    )
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="interpolate_ds reindexes the unsorted overlap with NaN and fill_missing "
+           "restores only values equal to the schema na_value, so the untouched rows "
+           "between the updated ones are overwritten for every variable whose na_value "
+           "is not NaN (str, int, float with a sentinel); datetime variables raise "
+           "instead (#139).",
+)
+def test_update_of_non_adjacent_unsorted_rows_keeps_rows_between(tmp_path):
+    """Overwriting rows 0 and 2 of an unsorted coordinate must leave row 1 intact."""
+    schema_dict = {
+        "VARS": {
+            "label": {"type": "str[8]", "coords": ["x"]},
+            "count": {"type": "int64", "na_value": -1, "coords": ["x"]},
+        },
+        "COORDS": {"x": {"unit": "", "type": "float64", "sorted": False}},
+        "ATTRS": {"STORE_URL": str(tmp_path / "unsorted_gap.zarr")},
+    }
+
+    zf.open_store(schema_dict).update(
+        pl.DataFrame({"x": [0.0, 1.0, 2.0], "label": ["a", "b", "c"], "count": [0, 1, 2]})
+    )
+    zf.open_store(schema_dict).update(
+        pl.DataFrame({"x": [0.0, 2.0], "label": ["A", "C"], "count": [10, 12]})
+    )
+
+    ds = zf.open_store(schema_dict).dataset
+    np.testing.assert_array_equal(ds["label"].values, ["A", "b", "C"])
+    np.testing.assert_array_equal(ds["count"].values, [10, 1, 12])
 
 
 def test_merge_ds_expands_empty_cartesian_extension(smart_tmp_path):

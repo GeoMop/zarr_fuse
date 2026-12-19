@@ -263,6 +263,20 @@ def test_normalize_update_coords_merges_sparse_rounded_duplicates():
     assert normalized["borehole_project_id"].item() == "project-1"
 
 
+def test_interpolate_coord_sorted_reports_values_before_the_start(caplog):
+    """A sorted coordinate can not add values before its first stored value, they are reported."""
+    old = np.array([0.5, 1.0, 2.0])
+    new = np.array([0.05, 0.5, 1.0])
+    schema = zf_schema.Coord(_ctx(dict(name="depth", unit="", sorted=True)))
+
+    caplog.set_level(logging.WARNING, logger="zarr_fuse.interpolate")
+    idx_sorter = sort_by_coord(new, old, schema, dflt_logger)
+    merged, _ = interpolate_coord(new, old, idx_sorter, schema, dflt_logger)
+
+    assert np.allclose(merged, [0.5, 1.0])
+    assert "Rejected coordinates: [0.05]" in caplog.text
+
+
 def test_interpolate_coord_sorted_no_new_logs_only_extension_values(caplog):
     old = np.array([0.0, 1.0, 2.0])
     new = np.array([1.0, 1.5, 2.1, 3.0, 10.0])
@@ -653,6 +667,30 @@ def test_interpolate_ds_does_not_spread_nan_values():
         np.array([10.0, 15.0, np.nan, 25.0, 30.0, 40.0]),
         equal_nan=True,
     )
+
+
+def test_interpolate_ds_keeps_string_values():
+    """A multi-row update along a sorted coordinate must not truncate string values."""
+    existing_ds = xr.Dataset(
+        {"name": ("x", np.array(["first"]))},
+        coords={"x": np.array([0.0])},
+    )
+    update_ds = xr.Dataset(
+        {"name": ("x", np.array(["second", "third"]))},
+        coords={"x": np.array([1.0, 2.0])},
+    )
+    schema = {
+        "x": zf_schema.Coord(_ctx({
+            "name": "x",
+            "unit": "",
+            "sorted": True,
+            "step_limits": [],
+        })),
+    }
+
+    interpolated, _ = interpolate_ds(update_ds, existing_ds, schema)
+
+    np.testing.assert_array_equal(interpolated["name"].values, np.array(["second", "third"]))
 
 
 def test_interpolate_ds_preserves_empty_target_coord():

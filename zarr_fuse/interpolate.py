@@ -191,6 +191,14 @@ def interpolate_coord(new_values:np.ndarray, old_values:np.ndarray,
             context="New coordinate values",
         )
 
+        # Following check was motivated by the 'depth' coord of
+        # Bukov dataset. It should be generalized to a sorted coord with a prescribed set or range of values.
+        # This will be considered once interpolate will be refactored into an independent filter.
+        if len(old_values) > 0 and new_sorted[0] < old_values[0]:
+            log.warning(
+                f"Dimension {schema.name}: values before the first stored value {old_values[0]} "
+                f"can not be added. Rejected coordinates: {new_sorted[new_sorted < old_values[0]]}."
+            )
         old_part_min = new_sorted[0]
         old_range_min = np.searchsorted(old_values, old_part_min, side='left')
         old_part_max = new_sorted[-1]
@@ -299,8 +307,18 @@ def interpolate_ds(ds_update: xr.Dataset, ds_existing: xr.Dataset,
 
     # Phase 3: interpolate ds_sorted to new coords
     dim_sorters = {d: sorter for d, (sorter, _) in dim_idx_sort.items()}
-    ds_sorted = ds_update.isel(**dim_sorters)
+    
+    # Dataset.interp() interpolates numeric and datetime-like values and defaults to the 'nearest'
+    # lookup for booleans, objects, and fixed-length Unicode (U).
+    # However xarray 2026.09 drops variable-length strings (kind T) and fixed-length bytes (S) along interpolated axes.
+    # 
+    # Following is a workaround for that. The 'S' kind is not used in schema so no use for it.
+    # Casting T to object enables nearest lookup and lets where() insert NaN.
+    vlen_str = {name: da.astype(object) for name, da in ds_update.data_vars.items() if da.dtype.kind == "T"}
+    ds_sorted = ds_update.assign(vlen_str).isel(**dim_sorters)
 
+
+    # Catch case of single value coordinates, these must be interpolated by nearest.
     nearest_coords = {
         dim: coords
         for dim, coords in interp_coords.items()
@@ -322,6 +340,8 @@ def interpolate_ds(ds_update: xr.Dataset, ds_existing: xr.Dataset,
     # positions below so sparse data does not contaminate neighboring values.
     ds_for_interp = ds_nearest.copy()
     for var_name, data_array in ds_nearest.data_vars.items():
+        if not np.issubdtype(data_array.dtype, np.number):
+            continue
         for dim in linear_coords:
             if dim in data_array.dims:
                 data_array = data_array.interpolate_na(
