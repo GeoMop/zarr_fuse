@@ -1,5 +1,5 @@
-{{- if and .Values.timeseriesLod.enabled (or (not .Values.frontend.config.enabled) (ne (int .Values.frontend.replicaCount) 1)) }}
-{{- fail "timeseriesLod requires frontend.config.enabled and one frontend replica" }}
+{{- if and .Values.timeseriesLod.enabled (not .Values.frontend.config.enabled) }}
+{{- fail "timeseriesLod requires frontend.config.enabled" }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -9,12 +9,6 @@ metadata:
     {{- include "holoviz.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.frontend.replicaCount | int }}
-  {{- if .Values.timeseriesLod.enabled }}
-  # Unmount the writable volume from the old pod before starting its replacement.
-  strategy:
-    type: Recreate
-    rollingUpdate: null
-  {{- end }}
   selector:
     matchLabels:
       {{- include "holoviz.selectorLabels" . | nindent 6 }}
@@ -25,6 +19,9 @@ spec:
       {{- if .Values.frontend.config.enabled }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/frontend/configmap.yaml") . | sha256sum }}
+        {{- if .Values.timeseriesLod.enabled }}
+        timeseries-overview-revision: {{ .Release.Revision | quote }}
+        {{- end }}
       {{- end }}
     spec:
       securityContext:
@@ -42,21 +39,14 @@ spec:
         {{- end }}
         {{- if .Values.timeseriesLod.enabled }}
         - name: timeseries-lod
-          persistentVolumeClaim:
-            claimName: {{ include "holoviz.fullname" . }}-lod
+          emptyDir: {}
       initContainers:
         - name: build-timeseries-overview
           image: "{{ .Values.registry.host }}/{{ .Values.frontend.image.name }}:{{ .Values.frontend.image.tag }}"
           imagePullPolicy: {{ .Values.frontend.image.pullPolicy }}
           workingDir: /ui
-          command: ["/bin/sh", "-ec"]
-          args:
-            - |
-              if [ ! -f /opt/dashboard/lod-workdir/timeseries-overviews/rock_temp.zarr/zarr.json ]; then
-                exec python -m dashboard.scripts.build_timeseries_lods /opt/dashboard/config/zf_view.yaml \
-                  bukov_endpoint /bukov --workdir /opt/dashboard/lod-workdir
-              fi
-              echo "Reusing the saved Bukov overview"
+          command: ["python", "-m", "dashboard.scripts.build_timeseries_lods"]
+          args: ["/opt/dashboard/config/zf_view.yaml", "bukov_endpoint", "/bukov", "--workdir", "/opt/dashboard/lod-workdir"]
           envFrom:
             - secretRef:
                 name: {{ include "holoviz.s3SecretName" . }}

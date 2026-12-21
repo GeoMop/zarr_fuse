@@ -68,8 +68,6 @@ frontend:
 
 timeseriesLod:
   enabled: false
-  storageSize: 1Gi
-  storageClassName: ""
 
 ingress:
   className: "nginx"

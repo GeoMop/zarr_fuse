@@ -79,14 +79,10 @@ helm -n "$NAMESPACE" rollback "$RELEASE" <REVISION>
 
 ## Bukov time-series overview
 
-The Bukov development workflow enables `timeseriesLod.enabled`. On the first rollout, an init container uses
-the existing dashboard S3 Secret to generate `rock_temp.zarr`. Helm creates a 1 GiB persistent volume claim
-using the namespace's default storage class. Set `timeseriesLod.storageClassName` if the cluster requires an
-explicit storage class. The dashboard mounts the result read-only and starts after preprocessing finishes.
-
-Later deployments and pod restarts reuse the saved snapshot. The overview claim uses `ReadWriteOnce` and the
-chart uses one dashboard replica for this mode. During an upgrade, the old pod stops before the replacement
-pod mounts the claim. For a new snapshot, start with an empty overview volume.
+The Bukov development workflow enables `timeseriesLod.enabled`. Each Helm rollout starts a new pod. Its init
+container uses the existing dashboard S3 Secret to build `rock_temp.zarr` in the pod's temporary storage. The
+dashboard starts after preprocessing finishes and mounts the result read-only. A replacement pod builds a fresh
+overview, and a dashboard container restart within the same pod can reuse the file.
 
 ## GitHub Actions
 
