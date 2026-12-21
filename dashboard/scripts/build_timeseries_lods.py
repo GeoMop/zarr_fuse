@@ -2,6 +2,7 @@
 
 import argparse
 import mmap
+from collections import deque
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryFile
@@ -29,7 +30,7 @@ def build_timeseries_lods(
     reduction_factor: int = 4,
     point_budget: int = 1200,
 ) -> None:
-    """Read each physical time block once into a temporary disk-backed array."""
+    """Read each source time block once and save only the coarsest overview level."""
     if destination.exists():
         raise FileExistsError(destination)
     fields = resolve_schema_fields(client._view_config(view).schema, group)
@@ -66,8 +67,9 @@ def build_timeseries_lods(
                     timesteps, values, cadence, origin, reduction_factor=reduction_factor, point_budget=point_budget,
                 )) as levels:
                     source = "/".join(filter(None, (view, group.strip("/"), VARIABLE)))
+                    coarsest = deque(levels, maxlen=1)
                     write_lod_store(
-                        destination, timesteps, values, boreholes, depths, levels,
+                        destination, timesteps, values, boreholes, depths, coarsest,
                         source=source, bucket_origin=origin, nominal_interval=cadence,
                         reduction_factor=reduction_factor, point_budget=point_budget,
                     )
